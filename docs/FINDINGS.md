@@ -6023,3 +6023,32 @@ out of scope).
   build's behaviour is the one every earlier run validated.
 - Not run (no device, by design): install, touch, lifecycle HOME -> resume, and
   the device 1 ms-poll A/B.
+
+### Addendum 2 (same session) - the play-area pass was luck; the load livelock is intermittent
+
+Replayed the route that read `FIGHT!` (`logs/s2_fast1_log.txt`, t=208-235) twice with
+the identical OCR route, one arm per binary:
+
+| run | binary | Continue | LOADING | what happened after |
+|---|---|---|---|---|
+| s3_def_play | default | t=216 | 238-249 | never reached the HUD; 10 fps bursts, 0 fps seconds, one 3.4 s frame; CPU 130-160 %, `natcalls=0` in the stalls; pool 94 |
+| s3_fast_play | `-Fast` | ~200 | 226-233 | 3.3 s and 1.7 s frames; by t=260 `tick=0/s`, **104/104** main-thread samples in `WaitForSingleObject`, `natcalls=0`, 1.47 cores, pool 94 |
+
+So **1 of 4** `Continue` runs got through and 3 stalled at pool 93-94 with the
+machine burning ~1.4 cores and no bridged calls. The pass is not a `-Fast`
+effect - it is the intermittent load livelock, the same family as the
+intermittent device crash/freeze (1/13, 1/5) recorded in 2026-11-27/28.
+
+Consequences:
+
+- The play-area split is **blocked by an intermittent defect, not by the run
+  budget**: more runs buy a ~25 % chance of a pass, and even the pass that
+  happened sampled 324-747 ms frames, i.e. *not* the 17.5-25 ms first area. A
+  play-area sample from this build would not be the shipped-condition frame.
+- The pool guard cannot be tested on the oracle: `debug.korra.poolguard` lives
+  only in `src/host_android` (`__system_property_get`); there is no Windows knob,
+  and adding one is new host work outside this session's file scope. It is also
+  containment, not a fix - the writer is still unnamed.
+- The stable, reproducible, shipped-relevant sample remains the boot/menu state
+  in the main entry: 21-24 ms frames, main thread 16-19 % on-CPU, 34 waits,
+  `-Fast` neutral.

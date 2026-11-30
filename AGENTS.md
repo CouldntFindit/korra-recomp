@@ -702,3 +702,15 @@ Append only; newest last. Format: date — attempt — outcome — next idea.
   (0.8 %) with `recomp_0053` at zero. Use the `-Fast` A/B for translation
   questions, not the histogram, and read a high `proc` core count as workers
   overlapping outside the lock.
+
+- 2026-12-01 - "the `-Fast` arm that read `FIGHT!` shows dropping `volatile`
+  matters for the load" - **no: luck.** Replayed the identical route on both
+  arms: default reached LOADING at 238-249 s and never reached the HUD (10 fps
+  bursts, 0 fps seconds, a 3.4 s frame, pool 94); `-Fast` reached LOADING at
+  226-233 s and by t=260 was `tick=0/s` with 104/104 main-thread samples in
+  `WaitForSingleObject`, `natcalls=0`, 1.47 cores, pool 94. 1 of 4 `Continue`
+  runs passes, and the pass sampled 324-747 ms frames - not the 17.5-25 ms first
+  area. Do not read one pass as a build difference; the load livelock is
+  intermittent like the device freeze. The pool guard is Android-only
+  (`debug.korra.poolguard` -> `__system_property_get`), so the oracle cannot
+  test it without new host code.
