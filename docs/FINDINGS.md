@@ -5823,3 +5823,176 @@ launches attempted = 2 injection A/B + 2 valid qualification + 6 void + 2
 aborted campaign starts; 1 build; commits `7902218` (port) and this docs
 commit. Device properties were returned to shipping/default at the end
 (`poolguard=0`, `wait_us=1000`, `poolinject`/`poolprobe` empty).
+
+## 2026-12-01 - Windows-oracle CPU split: the frame is 34 wait round-trips, not translation; `-Fast` is neutral again, and the Continue load does not finish
+
+Session scope: Windows oracle only (no device attached by design), HEAD `eb98cb1`
+verified by subject, diagnostics branch untouched, no pcrecomp change, no build
+script change. One new default-off host probe (`src/host/thread_probe.c`,
+`KORRA_TPROBE=1`) plus its two init lines in `main.c`.
+
+### What [perf] cannot say, and the probe that says it
+
+`[perf]` reports the frame's wall time, the *process* CPU total and the wall
+time inside bridged calls. The machine lock is not a bridged call, so nothing in
+it separates "the main thread was on-CPU running lifted code" from "it was
+parked". The new probe samples `QueryThreadCycleTime` (main thread) and
+`QueryProcessCycleTime` (process) once per frame tick, the same
+`[frameMgr+0x5c]` clock, and prints one line a second:
+
+    [thr] t=..s n=.. dt=..ms main=..ms(..%) user=..ms proc=..ms(..cores)
+
+`main`/`proc` are calibrated at boot (2.5 Gcycles/s on this machine);
+`user` is the same thread's `GetThreadTimes` delta and cross-checks `main`
+within 0.6 ms. It installs no hooks and takes no lock, so it is safe beside
+`[perf]` and `KORRA_TRACE_SCENE` (all three appear in the same log).
+
+### Route (the scene is not free)
+
+Plain `KORRA_PAD_AUTO` and fixed timelines do not reach gameplay: the title
+screen only appears at **t ~55-66 s** (CRIWARE splash ~40 s), so the 44/47/53 s
+taps of the 2026-11-28 New Game timeline land on the splash, and `AUTO`'s taps
+start at 12 s. The route that works is OCR-driven A-only (Windows OCR mangles
+this font - "PRESS ANY BUTTON" reads "PK ESS ANY BUT TON" - so markers must be
+fragments): title -> ~30 s auto-save notice -> ~30 s controller notice -> main
+menu -> Story -> **Continue** (the save is `<Documents>\Korra\GameData.dat`,
+7,856 B). Boot-to-menu is ~190 s on this build, and `PRESS ANY BUTTON` on the
+title screen is itself an ~8 fps state: the idle title, the notices and the
+loading screen are all ~100-500 ms frames on this host.
+
+### The split (all runs `KORRA_PERF=1 KORRA_TPROBE=1 KORRA_TRACE_SCENE=1`)
+
+Boot/menu seconds (`tick >= 25/s`), which is the only state every run reaches:
+
+| run | binary | input | frames n | dt avg / med | main busy | proc | cores |
+|---|---|---|---|---|---|---|---|
+| s1_nopad | default | none | 33 | 22.6 / 20.2 ms | 3.8 ms (18 %) | 29.8 ms | 1.38 |
+| s1_timer | default | pad, no press (+timer control) | 31 | 21.4 / 21.7 ms | 3.5 ms (17 %) | 29.6 ms | 1.40 |
+| s1_auto | default | pad + `PAD_AUTO` | 33 | 21.4 / 18.9 ms | 3.3 ms (16 %) | 28.7 ms | 1.38 |
+| s2_def1 | default | OCR Continue | 33 | 24.4 / 21.7 ms | 4.4 ms (18 %) | 32.7 ms | 1.34 |
+| s2_fast1 | `-Fast` | OCR Continue | 33 | 22.4 / 19.8 ms | 4.1 ms (19 %) | 29.2 ms | 1.33 |
+
+The same run in the title/attract/load state (`flow=0x9`, `tick` 1-24/s) widens
+to `dt` 165-460 ms with `main` still 10-14 % and `proc` still 1.4 cores; the
+parked seconds (`tick = 0`) reach `dt` 1.5-2.6 s with `main` 7-10 %.
+
+Per-frame native wait, from the printed slow-frame lines (34
+`WaitForSingleObject` calls every frame in every state):
+
+- healthy menu frame: 47-54 ms total -> **~1.6 ms per 1 ms poll**
+- idle title frame: 96-124 ms -> **~3.5 ms per poll**
+- Continue load frame: 524 ms -> **~15.4 ms per poll**
+
+The frame is (number of polls that miss) x the poll's cost, not the main
+thread's compute. `main` is 16-19 % of a 21-24 ms frame, and the process
+already runs 1.3-1.4 cores, i.e. guest work overlaps outside the lock.
+
+### The poll cost is the host's timer, and it cannot be lowered here
+
+`Sleep(1)` on this machine takes **16.06 ms** (50-sample mean) and calling
+`timeBeginPeriod(1)` in a holder process moved it only to **15.37 ms** - so a
+`WaitForSingleObject(h, 1)` that misses costs ~15.6 ms, not 1 ms, and nothing
+short of replacing the wait can change that. The device's 42 polls cost 1 ms
+each by construction (`nanosleep`). Any oracle/device frame comparison must
+account for this: the oracle is 3-15x *worse* per missed poll, which is why the
+same guest poll loop reads 21 ms on the oracle and 113 ms on the S24.
+
+### `-Fast` A/B (the translation-cost test)
+
+Both arms 260 s, same OCR route, default limiter, same session, generated
+objects identical (the generated C has not changed since 2026-11-20; only host
+objects were rebuilt):
+
+- dt: 24.44 -> 22.37 ms, delta **-2.07 ms, pooled SE 1.69** (t = -1.2)
+- main busy: 4.37 -> 4.14 ms
+- proc CPU per frame: 32.65 -> 29.24 ms, delta -3.41 ms, pooled SE 2.82
+- the three default-arm control samples above average 21.8 ms dt, i.e. the fast
+  arm is inside the run-to-run spread
+
+**Not the lever.** This reproduces the 2026-11-20 result (45.3 vs 45.7 fps) on a
+different state and build, so dropping `volatile` (or `/O2`, or splitting
+`recomp_0053`) cannot be expected to move this frame. Decision: stop translation
+work; Stage 2 inventory below.
+
+### Where the main thread's EIP samples land (map file -> TU)
+
+27,309 samples over 259 s (default arm, `KORRA_PERF_TOPS=16`): native waits
+**71.8 %**, module code **27.4 %** (`win32u.dll+0x330C` 3,977 = the message
+pump, `ntdll.dll+0x7858C`/`+0x7A19C` 1,755/1,050 = waits), host code **0.8 %**.
+
+Restricted to the boot/menu seconds where the main thread actually runs
+(3,299 samples): host code **2.4 %** (80 samples), of which `_mach_lock`
+**40** - half of the main thread's own code time is the machine-lock spin - and
+`fn_recomp_lookup`/`native32_name` are the probe's own overhead. Lifted guest
+code is **~27 samples (0.8 %)**; `recomp_0053` has **zero** samples and
+`memcpy`/`memmove` 0-14 over the whole run. The largest lifted entries are
+single digits: `sub_005526D0` (0016) x3, `sub_00754840` (the limiter, 0040) x2,
+`sub_00748730`/`sub_0074FCA0` (0039) x1 each.
+
+So neither `recomp_0053` nor the CRT dominates; **no translation unit
+dominates**. Caveat: the sampler reads the main thread only, and the workers
+(1.3-1.5 cores) are exactly what the A/B above is for - it agrees with the
+histogram.
+
+### The scope failure: the play area is not reachable on this build
+
+`Continue` reaches `LOADING` at ~145 s and then the engine livelocks in the
+load: the resource pool climbs 73 -> 94 and stops, `tick = 0/s` for whole
+seconds, **107/107** main-thread EIP samples in `WaitForSingleObject` with
+`natcalls = 0`, while the process still burns 1.3-1.5 cores, `oth-nat`
+`WaitForSingleObject` sums 6-15 s/s and `EnterCriticalSection` 400-870 ms/s.
+The fast arm got through once (OCR read `FIGHT!` at t=208-235 s) and then ran
+324-747 ms frames; the default arm never did.
+
+Consequence: the 2026-11-20 "17.5-25 ms first area" number is **not
+reproducible** on this build, so this session cannot produce a play-area sample.
+That is the pool/job-system defect the guard session owns (the parked
+`stage1-poolprobe` branch), not a performance measurement, and it is not chased
+further here.
+
+### Stage 2 inventory (handoff dominates; translation is closed)
+
+What a thread-local register file has to touch, in the order the data says
+matters:
+
+1. **Runtime state** (`pcrecomp/runtime/native32/native32.c`): `mstate` is
+   already per-thread TLS (saved registers, guest stack, TIB); the global
+   register file (`g_eax`, `g_esp`, ...) and the `g_tk_*` ticket lock are the
+   change. `regs_load`/`regs_save` become thread-local no-ops except around
+   attach/detach. The main thread's own time in `_mach_lock` (40 of 80 host
+   samples) is the direct measure of what this removes.
+2. **Generated code contract**: confirm every register reference in
+   `recomp_types.h`/the generated C resolves through the macro, not through a
+   taken address of the global symbol; that is the scope check before touching
+   the runtime. If any generated site takes the address, Stage 2 needs a relift
+   (290 s, out of this session's scope).
+3. **Atomics and memory order**: today the machine lock supplies x86 ordering
+   for every `lock`-prefixed op; with the lock gone the lifted `cmpxchg`/`xadd`/
+   `lock inc` must become host atomics with acquire/release, preserving x86 TSO
+   on ARM64. A wrong mapping here is silent corruption, not a slow frame.
+4. **Host tables the lock serialized implicitly**: D3D9 token table, handle/file
+   table, audio device/mixer state, save device, object table, arena allocator.
+   The probe shows 1.3-1.4 cores of parallel CPU already, so these are partially
+   concurrent today; each needs its own lock or atomic discipline.
+5. **The wait itself stays**: 34 engine waits per frame are the guest's own
+   design. Removing the lock removes the re-entry cost around them, but on the
+   oracle a missed poll still costs 15.6 ms (the timer result above), so the
+   oracle's gain is bounded by that; the device's 1 ms polls are already the
+   right granularity.
+6. **Verification**: same probes, Stage 0's 18 scenarios + Q1-Q4, the
+   save/audio/lifecycle regressions, a long run; and the 2026-11-27 two
+   SIGSEGVs (pool-header fault) stay the safety gate - Stage 2 does not fix
+   them and the guard must be on.
+
+### Budget actuals
+
+Wall clock ~4 h (target 6, hard 8). **12 Windows runs** (cap 12): 1 instrument
+validation, 3 route attempts, 2 OCR-route fixes, 3 scene/route runs, 2 A/B arms,
+1 timer control. **2 builds** (cap 3): default + probe, `-Fast` + probe.
+**2 commits**: the probe, and this record.
+
+**Not verified:** a play-area (tutorial) sample on Windows - blocked by the load
+livelock; the device side (no phone, by design); whether the one `FIGHT!` run is
+reproducible; `KORRA_TPROBE`'s per-frame lines under a heavy 60 fps state (only
+the 1 s aggregate was used); the Stage 2 scope check in item 2 (not attempted,
+out of scope).

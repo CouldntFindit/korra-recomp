@@ -663,3 +663,42 @@ Append only; newest last. Format: date — attempt — outcome — next idea.
   scene globals do not move at the menus and the engine's pad accumulator did not
   change in the one run that watched it, with the driver never forcing the
   foreground.
+
+- 2026-12-01 - "The Windows oracle's 17.5-25 ms first area is a baseline I can
+  re-measure" - **not reproducible on this build, and the route is the reason.**
+  `PAD_AUTO` taps from 12 s but the title only appears at t~55-66 s (CRIWARE
+  splash 40 s), and the 2026-11-28 New Game timeline taps at 44/47/53 s land on
+  the splash; the working route is OCR-driven A-only (markers must be fragments:
+  Windows OCR reads "PRESS ANY BUTTON" as "PK ESS ANY BUT TON") through ~30 s
+  auto-save and ~30 s controller notices to Story -> Continue. Boot-to-menu is
+  ~190 s, and `Continue` reaches LOADING at ~145 s and then livelocks: pool
+  73 -> 94 and stops, `tick=0/s`, 107/107 main-thread EIP samples in
+  `WaitForSingleObject`, `natcalls=0`, process still 1.3-1.5 cores,
+  `oth-nat WaitForSingleObject` 6-15 s/s. Do not read the title/notice/load
+  frames (100-2500 ms) as gameplay. Next: the load livelock is the pool/job
+  defect the guard session owns, not a perf sample.
+- 2026-12-01 - "Dropping `volatile` (`build_host.ps1 -Fast`) is the cheap
+  translation win" - **neutral again, measured on the boot/menu state**: 33
+  one-second samples per arm, same route, same session, generated objects
+  identical: `dt` 24.44 -> 22.37 ms (delta -2.07, pooled SE 1.69), main-thread
+  busy 4.37 -> 4.14 ms, process CPU per frame 32.65 -> 29.24 ms (delta -3.41,
+  SE 2.82); the three default-arm control runs average 21.8 ms, so the fast arm
+  is inside the spread. Translation is not the lever; same conclusion as the
+  2026-11-20 45.3 vs 45.7 fps.
+- 2026-12-01 - "raise the timer resolution so the oracle's 1 ms `WaitForSingleObject`
+  polls cost 1 ms" - **cannot be done from here.** `Sleep(1)` on this machine
+  averages 16.06 ms and `timeBeginPeriod(1)` in a holder process moved it only
+  to 15.37 ms, so a poll that misses costs ~15.6 ms regardless. Measured poll
+  cost per miss: 1.6 ms (healthy menu), 3.5 ms (idle title), 15.4 ms (the
+  Continue load). The device pays 1 ms per poll by construction, so the oracle
+  is 3-15x worse per missed poll - the oracle/device frame difference is not a
+  like-for-like CPU comparison. Next: a host wait that does not round to the
+  tick would be the oracle-fidelity fix, not a device win.
+- 2026-12-01 - "the `[perf]` EIP histogram tells you which lifted TU is hot" -
+  **only for the main thread, and it is almost never in lifted code**: 27,309
+  samples over 259 s were 71.8 % native waits, 27.4 % `win32u`/`ntdll` (message
+  pump and waits) and 0.8 % host code; in the boot/menu seconds the host share
+  was 2.4 % (80 samples), half of them `_mach_lock`, and lifted code ~27 samples
+  (0.8 %) with `recomp_0053` at zero. Use the `-Fast` A/B for translation
+  questions, not the histogram, and read a high `proc` core count as workers
+  overlapping outside the lock.
