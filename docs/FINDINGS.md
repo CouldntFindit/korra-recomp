@@ -5996,3 +5996,30 @@ livelock; the device side (no phone, by design); whether the one `FIGHT!` run is
 reproducible; `KORRA_TPROBE`'s per-frame lines under a heavy 60 fps state (only
 the 1 s aggregate was used); the Stage 2 scope check in item 2 (not attempted,
 out of scope).
+
+### Addendum (same session) - Stage 2 scope check on paper: no relift needed
+
+- `recomp_types.h` reaches the register file only through macros (`#define eax
+  g_eax` under `RECOMP_GENERATED_CODE`; `RECOMP_REGS_LOCALS`/`_OUT`/`_IN` when
+  `RECOMP_LOCAL_REGS` is defined, which this build does not define).
+- No generated file takes the address of a register: there is no `(&reg)` form
+  in the 76 generated translation units (the `&` matches are bitwise ANDs).
+- The runtime takes addresses only of the per-thread saved state
+  (`regs_load(&m->r)` / `regs_save(&m->r)`), so `mstate` is already the natural
+  per-thread home for a register file.
+- Therefore Stage 2 is a runtime + host-table thread-safety change, not a
+  relift: the 290 s relift is off the critical path. `RECOMP_LOCAL_REGS`
+  (already implemented, off) is the cheap intermediate experiment - it keeps
+  the machine lock but removes most global-register traffic per function.
+
+### No-regression evidence from this session's runs
+
+- Save: `<Documents>\Korra\GameData.dat` still 7,856 B and `SystemData.dat`
+  16 B; the Continue load opened that save and reached `LOADING` (it parses).
+- Audio: both A/B arms ran the sink (peak -11.7 dBFS, the Hw callback thread
+  started); 1,921 underruns accumulated in the load livelock, i.e. the voice is
+  fed while frames flow and starves with them.
+- No runtime path changed: `KORRA_TPROBE` is inert unless set, so the default
+  build's behaviour is the one every earlier run validated.
+- Not run (no device, by design): install, touch, lifecycle HOME -> resume, and
+  the device 1 ms-poll A/B.
