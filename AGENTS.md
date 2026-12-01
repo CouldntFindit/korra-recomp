@@ -745,3 +745,18 @@ Append only; newest last. Format: date — attempt — outcome — next idea.
   ms (baseline 4205/1017). The queue is never empty in this state, so every
   hand-over wakes all 20-30 waiters regardless of the timeout. Next: the Stage 2
   spike (plan 5.3), not a lock parameter.
+
+- 2026-12-01 — "a host table is what Stage 2 has to un-serialize" — **only
+  2.7-2.9 % true.** `KORRA_LOCKPROBE=1` (`src/host/lock_probe.c`, `d952b0d`)
+  charges each bridged call two QPC windows on the calling thread: `rel`
+  (pre_hook -> post_hook, the machine **released**) and `gap` (machine **held**).
+  In the healthy boot/menu state (34-36 s per run, two runs) the engine's own
+  wait objects are **97.1-97.3 %** of bridged time (64-70k calls/s, 285-306
+  us/call); D3D9 is 1.7-1.8 % and 63 % of host-table time; audio 0.09 %; file
+  0.01 %; the machine-held bucket is 1,631-1,660 ms/s and contains guest code,
+  no table. Structural reason: `native32.c` releases the lock at :367 and
+  re-takes it at :413, so no bridged table is under it - only shims and probes
+  are. D3D9's per-call cost is the one that grows under load (25-28 us healthy,
+  325-713 us in the stall, absolute ms/s rising while its rate falls 18-40x).
+  Next: the phased Stage 2 plan (register file -> atomics -> ticket removal ->
+  tables in that order), not a table fix.

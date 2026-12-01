@@ -6386,3 +6386,193 @@ runs would be needed for even 50 % power against a 1/3 rate); whether a
 `WakeByAddressSingle`-with-ticket-map hand-over (a redesign, out of scope here)
 would change the wake traffic; the per-thread CPU split of the 1.4-2.5 cores;
 the device side (no phone, by design).
+
+## 2026-12-01 (Stage 2 spike) - no host table is under the machine lock; the frame's bridged time is 97 % the engine's own wait objects, and D3D9 is the only table with a per-call cost that grows under load
+
+Session scope: Windows oracle only (no phone attached, by design), HEAD
+`0140001` verified by subject, `stage1-poolprobe` untouched and not merged,
+`pcrecomp` read only (pin `09b3465`, `git status` clean, no commit there), no
+lifted or guest code touched, no gate tick. One new default-off host probe
+(`src/host/lock_probe.c`, `KORRA_LOCKPROBE=1`) plus its two init lines in
+`main.c` (`d952b0d`). Deliverable is the Stage 2 plan with measured occupancy
+per host table, not code.
+
+### Step 0 - where the lock is, read from the pin (not re-derived)
+
+`native32.c` (pin `09b3465`): the machine lock is a FIFO ticket lock, recursive
+per thread (`mach_lock` :102-114 with `MACH_SPIN 4096` then
+`WaitOnAddress(&g_tk_serving, ..., 1)` at :110; `mach_unlock` :115-128 with
+`WakeByAddressAll` only when `g_tk_next != g_tk_serving`). `native_bridge()`
+calls `native32_pre_hook` at :361 **with the machine held**, `mach_leave()` at
+:367, the callee, `mach_enter()` at :413, `native32_post_hook` at :420 with the
+machine held again. `native32_call_guest` :635-639 and `cb_run` :574-590 do the
+same around a whole guest entry.
+
+So the structural answer to "is the lock held across the access" is **no for
+every table reached through the bridge**, and that is not an accident of the
+shims: the bridge exists to release the machine around native calls. What *is*
+under the machine lock:
+
+- every shim (`recomp_lookup_import` -> `g_shims[i].fn`, no bridge): the Steam
+  stubs, `xinput_stub.c` under `KORRA_PAD`, `exit_probe.c`, the
+  `GetModuleFileNameA`/`GetModuleHandleA`/`GetProcAddress` shims;
+- the probes' own pre/post hooks (the reason a probe table is machine-held);
+- all lifted guest code, which is where the guest's arena/pool allocator lives.
+
+| table | owner / where | machine lock across the access | own lock | rate, healthy state | access |
+|---|---|---|---|---|---|
+| D3D9 device + token table | real d3d9.dll objects; `draw_probe.c` `g_obj[64]`/`g_tex[2048]` when `KORRA_DRAWPATH=1` | **no** (bridged COM); the probe's records are written from the post hook, i.e. **yes** for the probe | D3D9's internal device CS | 13,244-13,511 calls/s (~2,900 bridged calls/frame total) | read-write (state); probe tables read-mostly after first sighting |
+| file / handle | kernel32 (real handles, no host table) | no | kernel | 6 calls/s | read-mostly; write on save |
+| save device | same file APIs, `<Documents>\Korra` | no | kernel | inside the file rate; a save is a burst | write-once bursts |
+| audio mixer / sink | `xaudio2_stub.c` `g_voices[16]`, `g_device` | no | **own `CRITICAL_SECTION g_lock`** (:193), released around guest callbacks (:404-433) | 434-448 COM calls/s | read-write |
+| object table | real kernel objects on Windows; `ka_obj` + its own lock in `src/host_android/wait_objects.c` | no (the engine's waits are bridged) | kernel; the Android shim's object lock | 64,176-70,088 calls/s | read-write |
+| arena / pool allocator | lifted guest code (`sub_00828D80` free, `0x00829000` alloc) | **yes** (it is lifted code) | the guest's own critical section | not per-second measured; the only instrument counts frees per session (12,500, pool_watch) | read-write |
+| XInput | `xinput_stub.c`, a **shim** | **yes** (shims run under the machine lock) | none | ~34 polls/s (2026-11-28: 3,963 `GetDeviceState` in 117 s) | read-mostly |
+
+### Step 1 - the probe (one file, one build script-free, `d952b0d`)
+
+`KORRA_LOCKPROBE=1`. It chains `native32_pre_hook`/`native32_post_hook`, keeps a
+per-thread depth guard, takes no lock, writes no guest memory, and per bridged
+call charges two QPC windows to the thread that paid them:
+
+- **rel** = pre_hook -> post_hook: the machine is **released**; the callee runs
+  and `mach_enter` may wait to get back in. A table's own lock lives here.
+- **gap** = post_hook -> next pre_hook: the machine is **held**; lifted guest
+  code plus the re-entering wait.
+
+**rel** is classed per table - `wait` (engine waits and critical sections),
+`file` (files/dirs/enumerations, i.e. the save device too), `d3d9`, `audio`,
+`mem`, `din`, `oth` - by import name, and for an unnamed COM method by the
+module its code lands in (d3d9.dll -> d3d9, this exe -> the XAudio2 stub).
+Classification is cached per target (one `VirtualQuery` on first sighting).
+
+**gap** is only a per-thread total, and a single gap of 5 s or more is dropped,
+so a thread parked for whole seconds in `mach_enter` is **not** counted: the
+stall-state gap below is a lower bound, not the convoy.
+
+Output is one line a second (built whole, one `fwrite`):
+`[lock] t=Ns calls=.. rel=.. gap=.. ms/s | wait c=.. r=.. | d3d9 .. | .. | th<tid> c= r= g=`.
+
+The probe's first build had a NULL-write (`mod_range` wrote `*hi = 0`); it
+aborted the boot at 0.4 s (`0xC0000005` at `host+0x417B`, resolved to
+`_mod_range` in the map) and cost run 1. Fixed and rebuilt. The d3d9/dinput
+module ranges were also being resolved at init, before `native32_bind` loads
+them, so the first sound run (`lock1`) has no `d3d9` class. Runs 2 and 3 are
+the comparable pair.
+
+### Step 2 - three runs, boot/menu + Continue (300 s cap)
+
+Route: `build\s5_route.ps1` (OCR-gated `KORRA_KEYS=1` A-only, same as the
+parking-timeout session), env `KORRA_PERF/TPROBE/TRACE_SCENE/LOCKPROBE`, `PAD`,
+`KEYS`. Run 1 = the aborted boot (probe bug). Runs 2-3 (`lock2`, `lock3`)
+reached LOADING; `lock2` reached the play area (`FIGHT!` at t=252 s), `lock3`
+stalled in the load, and both lost the window to the desktop at the end of the
+window (OCR read the desktop at t=292 s in lock3) - the log is valid up to
+there.
+
+Healthy state (`tick >= 20/s`, the boot/menu seconds that every run reaches;
+34 and 36 seconds; all figures are thread-time summed over all threads, so
+`rel + gap` is ~22 thread-seconds per second):
+
+| class | lock2 calls/s | lock2 rel ms/s | lock3 calls/s | lock3 rel ms/s | share of rel | µs/call |
+|---|---|---|---|---|---|---|
+| **wait (engine object table)** | 70,088 | **19,992** | 64,176 | **19,667** | **97.1-97.3 %** | 285-306 |
+| **d3d9** | 13,511 | 343 | 13,244 | 368 | 1.7-1.8 % | 25-28 |
+| oth (unclassified imports/COM) | 16,657 | 179 | 15,862 | 195 | 0.9 % | 11-12 |
+| audio (XAudio2 stub COM) | 448 | 18 | 434 | 19 | 0.09 % | 39-43 |
+| din (DirectInput) | 100 | 3 | 96 | 3 | 0.01 % | 29-30 |
+| file (incl. save) | 6 | 1 | 6 | 2 | 0.01 % | 225-326 |
+| mem | 2 | 0 | 2 | 0 | 0 | - |
+| **machine-held (gap)** | - | **1,631** | - | **1,660** | 7.5 % of rel+gap | - |
+
+D3D9 is **63 %** (lock2: 343/544) and **63 %** (lock3: 368/587) of all
+host-table time; every host table together is **2.7-2.9 %** of bridged time.
+
+Load state (`tick 1-19/s`, 214-219 s) and stall (`tick = 0/s`, 36-42 s):
+
+| state | calls/s | rel ms/s | gap ms/s | wait µs/call | d3d9 µs/call |
+|---|---|---|---|---|---|
+| healthy | 93,819-100,812 | 20,254-20,536 | 1,631-1,660 | 285-306 | 25-28 |
+| load | 11,436-17,145 | 15,666-16,178 | 1,643-1,871 | 4,102-7,019 | 59-88 |
+| stall | 1,796-3,867 | 10,139-10,620 | 1,757-2,102 | 8,148-15,258 | 325-713 |
+
+Per-second examples (`lock3`): t=24 s, 52 fps - `calls=145,208 rel=13,527.6
+gap=1,754.6 | wait c=117,973 r=12,914.4 | d3d9 c=12,163 r=372.7 | audio c=510
+r=19.2 | oth c=14,455 r=219.8`, busiest thread `th22268 c=12,162 r=936.9
+g=56.3` (94 % of its second inside a bridged wait). t=243 s, tick 0 -
+`calls=.. rel=20,537 gap=2,243`.
+
+The one table whose per-call cost grows with load is **D3D9**: 25-28 µs ->
+59-88 -> 325-713 µs (13-25x), and its absolute ms/s *rises* in the stall
+(343 -> 520-544) while its call rate falls 18-40x. That is the device's own
+serialization (Present/state), not the machine lock: D3D9 runs with the machine
+released.
+
+### The decision, against the table
+
+| row | verdict |
+|---|---|
+| one table dominates (>50 % of hold) | **no, not of hold.** Machine-lock hold attributable to a bridged host table is 0 ms/s by construction (:367 releases it) and is measured as such: the machine-held bucket is 1,631-1,660 ms/s and contains guest code + the re-entering wait, no table. D3D9 is 63 % of *host-table occupancy*, but occupancy is not hold and its absolute cost is 1.7 % of the frame's bridged time |
+| hold spread evenly | **this is the row.** Host tables are 2.7-2.9 % of bridged time in total; the frame's serialized cost is the guest's own wait design (97 %) plus the machine hand-over (the ticket's re-entry asked for 7.5 % of thread time even at 52 fps) |
+| hold unmeasurable / noise | no - the numbers reproduce within 1-2 % between runs |
+
+**Rank order for the thread-safety work** (occupancy, then rate, then the fact
+that it already shows load sensitivity):
+1. **object table** (`wait`, 64-70k calls/s) - 97 % of bridged time as *intended*
+   blocking, so not a contention finding, but it is the highest rate by 5x and,
+   on Android, it is the host's `ka_obj` table whose lock becomes the single
+   biggest serialization point once the ticket is gone;
+2. **D3D9 device/token table** (13.2-13.5k calls/s, 63 % of host-table time, the
+   only per-call cost that grows under load) - token lifetime and refcounts must
+   be atomic; this is the table where a wrong mapping is silent corruption;
+3. **audio mixer** (434-448 calls/s, own `CRITICAL_SECTION`, already released
+   around guest callbacks - keep that order);
+4. **file/handle + save device** (6 calls/s, kernel-serialized; the host owns no
+   table here, so the work is only the handle lifetime around teardown);
+5. **DirectInput** (96-100 calls/s) and the XInput shim (machine-held today
+   because it is a shim - it has to become self-locked, not machine-held);
+6. **arena/pool allocator** - not a bridged table: it is lifted code and its
+   cost sits inside the machine-held gap; it is the guest's own critical
+   section that has to stay correct, not a host table to lock.
+
+### The phased Stage 2 plan (written into `performance_plan.md` 5.3, plan only)
+
+1. **Register file to TLS, ticket still taken** (one build, no concurrency
+   change) - `regs_t` behind the existing `t_mach`; `regs_load`/`regs_save`
+   become no-ops except around attach/detach; A/B the boot/menu state and one
+   Continue load. No relift (proven 2026-12-01: `recomp_types.h` reaches
+   registers only through macros, no generated TU takes a register address).
+2. **Atomics before the lock comes off** - `lock`/`cmpxchg`/`xadd`/`lock inc` to
+   host acquire/release with x86 TSO preserved on ARM64 (`__atomic`,
+   `ldaxr/stlxr`); depth-1 behaviour identical; this is the step that needs the
+   5-run soak and the save/audio/lifecycle regressions, not a frame measurement.
+3. **Ticket removal, opt-in `KORRA_PERCPU=1`** - keep the ticket around a native
+   call and its shim, drop the per-back-edge serialization; measure stall rate,
+   median frame, `WaitOnAddress` threads, `natcalls`, and this probe's gap/rel.
+   Fail closed (shipping default the ticket).
+4. **Tables in the rank order above**, each with its own lock or per-thread
+   state; the object table first on Android, D3D9 first for correctness.
+5. **Verification ladder**: Stage 0's 18 scenarios + Q1-Q4 (`22/22`), the
+   `KORRA_LOCKPROBE` healthy/load/stall split reproduced, the save set
+   (7,856 / 16 B), the audio sink live, the HOME/resume lifecycle, and a long
+   run; the two 2026-11-27 pool SIGSEGVs stay the safety gate and Stage 2 does
+   not fix them (guard on).
+
+### Budget actuals
+
+Wall clock **~85 min** (target 90, hard 150). **4 Windows runs** (cap 4): 1
+aborted boot (probe NULL-write), 3 valid (`lock1` pre-fix, `lock2`, `lock3`).
+**3 builds** (cap 2, **over by one**: the probe build, the `mod_range` fix that
+the aborted boot forced, and the d3d9/dinput lazy-range fix without which the
+ranking has no D3D9 class - all three incremental, 6-11 s). **2 commits**
+(`d952b0d` the probe, this record). Selftest **60/60** after every host change;
+content guard clean on both commits.
+
+**Not verified:** the device side (no phone, by design); the per-thread split of
+the 1.3-1.8 cores; shim time (Steam/XInput shims run under the machine lock and
+are invisible to pre/post hooks - only their call rate is known); the 5 s gap
+cap hides a parked thread's convoy time, so the stall gap is a lower bound;
+whether D3D9's 325-713 µs/call in the stall is its internal lock, Present, or
+the driver; the arena allocator's per-second rate (no instrument counts
+allocations per second); one run per state is not a repeatability claim for the
+load/stall split (34-36 healthy seconds per run is).
