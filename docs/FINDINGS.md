@@ -6102,3 +6102,183 @@ the two-write hazard again, so thread counts read 0-24 on a line.)
 appears in every state, including the no-snapshot control: 69 events up to
 775 ms in `s1_nopad`, 101-132 events up to 879 ms in the OCR runs. The captures
 add load but do not create the blocking Present.
+
+
+## 2026-12-01 (wait-target session) - the Continue load is a machine-lock convoy, not a deadlock: no wait object separates the pass from the stall
+
+Session scope: Windows oracle only (no device attached by design), HEAD
+`60b6c39` verified by subject, `stage1-poolprobe` untouched and not merged, no
+pcrecomp change, no build-script change, no lifted code touched. One new
+default-off host probe (`src/host/wait_probe.c`, `KORRA_WAITPROBE=1`) plus its
+two init lines in `main.c`.
+
+### Step 0 - what the existing logs could and could not say
+
+The three stall logs from the earlier session (`s2_def1`, `s3_def_play`,
+`s3_fast_play`, plus the pass `s2_fast1`) were mined for the four questions:
+
+| question | answer (all four runs agree) |
+|---|---|
+| last pool number before the stall | **94**, reached 10-16 s after `flow=0x9` returns with `step=0xFFFFFFFF`; the pass (`s2_fast1`) also reached 94 (at t=142) and then continued |
+| `oth-nat` top-3 in the stall seconds | `WaitForSingleObject` 2.2-3.9 s/s, `Sleep` 0.7-1.3 s/s, `EnterCriticalSection` 0.46-0.76 s/s (`LeaveCriticalSection` 0.24-0.46) |
+| tids recurring in `EnterCriticalSection` >100 ms/s | the whole parked set, with **fixed EIPs**: `ntdll+0x7837C` (23212 the main thread, 24788, 5164, 29236, 15476, 12004, 11300, 17716, 13824, 11600), `ntdll+0x7A1CC` (19580, 18756, 10556, 252), `ntdll+0x7890C` (9364, 5000), `ntdll+0x7869C` (1224, 7752), `win32u+0x11DC` (5600), `ntdll+0x7A19C` (19676, 15888, 11408, 19180) |
+| any `[scene]`/`[wlog]` after LOADING | `[scene]` moves while the pool climbs 74 -> 94 and then **stops** (no line in the last 5-8 s of each stall run); `[wlog]` lines: **0** - the watch probe was never on |
+
+The census gives EIPs, not objects, so Step 0 cannot name a holder. The EIPs do
+resolve against the **32-bit** ntdll (the host is x86; `System32\ntdll.dll` is the
+wrong file): `0x7837C` = `ZwWaitForSingleObject+0xC`, `0x7858C` =
+`ZwQueryVirtualMemory+0xC`, `0x7869C` = `ZwDelayExecution+0xC`, `0x7890C` =
+`ZwWaitForMultipleObjects+0xC`, `0x7A19C` = **`ZwWaitForAlertByThreadId+0xC`
+(the `WaitOnAddress` syscall)**, `0x7A1CC` = `ZwWaitForWorkViaWorkerFactory+0xC`
+(a Windows thread-pool worker), and the win32u offsets are its `NtUser*` stubs.
+
+### Step 1 - the probe
+
+`KORRA_WAITPROBE=1` (new file, globbed by both build paths, no build-script
+edit): a per-thread slot for the wait in flight (immune to ring overwrite), an
+object table keyed by handle (creator caller, op count, last op/tid/caller), a
+signal ring, and a sampler thread that prints one block a second while the
+frame rate has been at or below `KORRA_WAITPROBE_FPS` (default 2) for
+`KORRA_WAITPROBE_MS` (default 10000). Each block is: every process thread
+(tid, module+offset, and the bridged wait it is in with handle/timeout/caller/
+age), every object that has a waiter (real type and state via `NtQueryObject`/
+`NtQueryEvent`/`NtQuerySemaphore`/`NtQueryMutant`), the critical sections a
+thread is blocked entering **with their real owner read out of the guest's
+`RTL_CRITICAL_SECTION`**, and the last ten signals. It chains to the hooks it
+finds, keeps the per-thread depth guard, takes no machine lock, writes no guest
+memory, and prints one buffered `fwrite` per line.
+
+The gate is "<= 2 frames/s for 10-20 s", not "tick = 0 for 10 s", because the
+stall never holds a zero tick that long: the longest run of whole 0 fps seconds
+in `s2_def1` is 7 s (t=248-253) - a 300-900 ms frame lands inside most seconds.
+Measured false positive: at the title screen the probe fired at t=68 on a 10 s
+stretch of 1 frame/s (`s4_wp1`), which is why the load runs used 20 s.
+
+### The four runs
+
+| run | env | result |
+|---|---|---|
+| s4_wp1 | probe + perf/tprobe/scene, **no `KORRA_PAD`** | route failure: real XInput, no pad, title for 306 s. Probe validated (596 lines, snapshot at t=68), but not a load run |
+| s4_wp2 | + `KORRA_PAD=1`, stall 20 s | OCR read `FIGHT!` at t=222; pool 94 -> 93; by t=300 frames median 459 ms, 0-2/s, `natcalls` 0-1436/s |
+| s4_wp3 | same | LOADING at t=234-238; pool 94; terminal `tick=0/s`, `natcalls=0`, `cpu=164%`, 105/105 main-thread samples in `WaitForSingleObject` |
+| s4_wp4 | same | pool 94 -> 93; frames median 296 ms, 0-3/s; terminal `tick=0/s`, `natcalls` 0-1479/s, `cpu=135-182%` |
+
+So this session's Continue-load runs are **2 stalls and 1 pass-with-crawl**; the
+pass is the one that read the HUD and still ran 300-1000 ms frames.
+
+### The holder table (s4_wp3, terminal snapshot t=300.0 s)
+
+The process has **57 threads** (perf's `census` prints at most 24 - a cap, not a
+count). At the sample instant every one of them is in an OS wait:
+
+| threads | EIP | bridged wait in flight |
+|---|---|---|
+| 26 | `ntdll+0x7A19C` `NtWaitForAlertByThreadId` | **none** - these are waiters inside `mach_enter` (`native32.c:110` `WaitOnAddress(&g_tk_serving, ..., 1)`, a **1 ms** poll) |
+| 14 | `ntdll+0x7837C` `NtWaitForSingleObject` | 12 with a record, 2 without |
+| 7 | `ntdll+0x7A1CC` `NtWaitForWorkViaWorkerFactory` | none - idle Windows thread-pool workers |
+| 3 | `ntdll+0x7890C` `NtWaitForMultipleObjects` | 1 with a record |
+| 3 | `ntdll+0x7869C` `ZwDelayExecution` (`Sleep`) | none |
+| 2 | `win32u+0x5FDC` | none |
+
+The named waits, with the caller VA and the object the probe resolved:
+
+| tid | caller | object | age |
+|---|---|---|---|
+| 8956 | `0x740CC0` | sem `0x6F4` (count 0/max 1, created by `0x740580`, last `ReleaseSemaphore` by `0x740E00` 3.9 s earlier) | 2.2 s |
+| 11608 | `0x740CC0` | sem `0x908` (same family) | 2.1 s |
+| 15492 | `0x7414E0` | sem `0x498` (slot post sem, created `0x740F30`, posted by `0x741410` 3.7 s earlier) | 3.7 s |
+| 1560, 17516, 3704, 7584 | `0x7414E0` | slot post sems `0x4E0/0x4F0/0x4F8/0x4A8`, posted 22-108 ms earlier | 10-100 ms |
+| **19824, 2256, 29136, 4640** | `0x7414E0` | slot post sems `0x804/0x988/0x9A0/0x93C` (created `0x740F30`), whose only ops are 4 failed `ResetEvent`s from `0x7F7C20` 265-285 s earlier | **257 s** |
+| 24384 | `0x8D1F78` | manual-reset event `0x534` (created `0x8D1FA4`), `ops=0` | **300 s** |
+| 5900 | `0x859F60` | auto-reset event `0x684`, last `SetEvent` by `0x85CDB0` 9.3 s before the sample | 51 s |
+| 3484, 21568, 29572 | `0x8D1F78` | events `0x244/0x518/0x52C`, set+reset cyclically | 0.6-6 s |
+| 27848 | `0x8A4E30` | `WaitForMultipleObjects(n=3)` on `{0x674, 0x5A4, 0x670}` | 10 s |
+
+Guest call sites, from the original instructions (base 0x400000): `0x740F30`
+creates the slot semaphores (`CreateSemaphoreA(NULL,0,1,NULL)`), `0x741410` is
+the pump (clamps the batch to `[esi+4]`, takes `[esi+0x10]` under
+`InterlockedCompareExchange`, stores the count at `[esi+0xc]`, then per slot
+`ReleaseSemaphore([slot+8])` + `WaitForSingleObject([slot+0xc])`), `0x7414E0` is
+the worker loop (waits `[slot+8]`, calls `[slot+0x10]`, releases `[slot+0xc]`),
+`0x740E00`/`0x740CC0` are the engine's async-request submit/wait pair,
+`0x8D1F78` is `WaitForSingleObject(h,INFINITE); ResetEvent(h)`, `0x8D1F94` is
+`SetEvent(h)` and `0x8D1FA4` creates the manual-reset event - i.e. the engine's
+own condition variable, and `0x7F7C20` is the teardown that resets and closes a
+whole handle cluster. `0x87EEE0` is the boot loader thread; `0x87F060` sets
+`0x68C` every ~20-90 ms.
+
+### The classification: no object separates the pass from the stall
+
+Diffed against `s4_wp2` (the run that reached the HUD), every one of those rows
+is the same: **the same four pool workers parked from t~42 s** (252,001 ms in
+wp2, 257,219 in wp3, 259,902 in wp4), the same `ops=0` event `0x534` waited on
+since t=1, the same 22-26 threads in `WaitOnAddress`, the same async-request
+waits. The pool is not static either: three slots complete jobs every 10-100 ms
+in the stall, and the pump is caught inside `ReleaseSemaphore` in some samples.
+
+So none of the first three rows of the decision table is supported:
+
+- **not a pool worker on a never-posted job semaphore**: four such workers exist
+  (parked 257 s on sems a destroyed pool left behind, poster `0x741410` never
+  fires for those slots) - but they are parked in the passing run too, and five
+  other slots keep turning over, so they are unused capacity, not the holder;
+- **not a lost wake**: every object on the frame's path was posted inside the
+  frame it is waiting in (the frame's async sem was released 3.9 s before a 4 s
+  frame ended), and the same objects behave the same way in the pass;
+- **all threads in OS waits** is true at every sample, but the pool is not
+  static and the other threads do make bridged calls, so it is not the
+  lost-wake row either.
+
+What the data does support is **host serialization on the machine lock**: 22-27
+of 57 threads sit in `WaitOnAddress` with no bridged call in flight at *every*
+one-second sample of the load state (menu heartbeats: 19-24), and the process
+burns 1.4-1.8 cores while the frame thread makes **zero** bridged calls and no
+thread is ever sampled in lifted code. That is the ticket lock's 1 ms parking
+lot (`native32.c:110`), i.e. 20-30 threads each re-checking the ticket every
+millisecond: kernel CPU with no throughput. The same table appears in the
+healthy menu, so the lock is a chronic cost; the load is where it becomes the
+wall, and the pass/stall difference is throughput (median frame 459 vs 296-366
+ms in the last 40 s, load unfinished in 2 of 3), not a named object.
+
+**Owner: unnamed.** The ticket lock's owner rotates at every bridged call and
+releases the lock around every native call, so a one-second sample cannot name
+one holder - the only statement the instrument supports is "the head of the
+queue is a guest thread inside its job, and the queue is 22-27 deep".
+
+### The fix layer, and why this session stops
+
+The layer is the **machine lock** (`pcrecomp/runtime/native32/native32.c`: the
+`g_tk_*` ticket lock, `WaitOnAddress` 1 ms parking) or the Stage 2 thread-local
+register file that removes it. Both are pcrecomp changes, so per this session's
+stop rule there is no fix here and no guest/lifted patch is proposed. A cheaper
+host-side experiment the data does support (not done, one hypothesis at a time):
+the parking timeout is 1 ms; a longer timeout with a proper
+`WakeByAddressSingle` on hand-over would cut the 20-30 x 1 kHz poll storm
+without changing semantics - measure it on this same state before believing it.
+
+### Correction to the record
+
+- **Threads: 57, not 24.** `perf_probe.c`'s `thread_census` stops at 24
+  (`printed < 24`), and every earlier "24 threads" figure (MASTER_STATE 1.9,
+  the 2026-12-01 addendum) read that cap as the population. The probe prints
+  the whole set.
+- **`ntdll+0x7A19C` is `WaitOnAddress`, not a generic wait**, and it is where a
+  machine-lock waiter parks; `0x7A1CC` is a Windows thread-pool worker, so the
+  census was also counting OS threads the guest never created.
+- The pool's four long-parked workers are **idle capacity**, not a defect
+  symptom: they are parked in the pass as well.
+
+### Budget actuals
+
+Wall clock ~2 h 05 (target 1.5, hard 2.5). **4 Windows runs** (cap 5): 1 route
+failure (`s4_wp1`, no pad), 3 Continue runs. **2 builds** (cap 1; both
+incremental, 12 s and 9 s - the second one fixed the probe's module labelling
+and was taken so the committed source matches the binary that produced the
+evidence). **2 commits**: the probe, and this record. Selftest 60/60 after the
+host change.
+
+**Not verified:** a per-thread CPU census (the 1.4-1.8 cores cannot be
+attributed to threads by this probe); whether a longer `WaitOnAddress` timeout
+changes the rate; whether the pass's HUD was gameplay or the tutorial's first
+prompt; the device side (no phone, by design); whether the four
+destroyed-slot workers ever matter (they are idle in both pass and stall).

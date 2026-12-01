@@ -714,3 +714,22 @@ Append only; newest last. Format: date — attempt — outcome — next idea.
   intermittent like the device freeze. The pool guard is Android-only
   (`debug.korra.poolguard` -> `__system_property_get`), so the oracle cannot
   test it without new host code.
+
+- 2026-12-01 - "the Continue load livelock has a holder I can name" - **no: the
+  wait-target census finds none.** `KORRA_WAITPROBE=1` (`src/host/wait_probe.c`)
+  printed every thread's in-flight wait with its handle, timeout, caller, age,
+  the object's real type/state and its creator, once a second through three
+  Continue runs. The passing run and the stalling runs have the **same table**:
+  the same four pool workers parked from t~42 s on slot sems a destroyed pool
+  left behind (`0x7414E0` waiting `0x804/0x93C/0x988/0x9A0`, never posted), the
+  same `ops=0` event `0x534` waited on since t=1, the same async-request wait at
+  `0x740CC0`, and the pool's other five slots still completing jobs every
+  10-100 ms. The load is a throughput collapse, not a deadlock: 22-27 of the
+  **57** threads sit in `ntdll+0x7A19C` (`WaitOnAddress`, the machine lock's
+  1 ms parking) at every sample, the frame thread makes 0 bridged calls, and no
+  thread is ever sampled in lifted code. Next: the lock's parking timeout or the
+  Stage 2 thread-local register file - both pcrecomp changes, not host ones.
+- 2026-12-01 - "the process has 24 threads" - **it has 57.** `perf_probe.c`'s
+  `thread_census` stops at 24 (`printed < 24`); read that cap as a cap. The
+  census also counts Windows thread-pool workers (`0x7A1CC`) and the host's own
+  probe threads, so a guest-thread count needs the EIP list, not the entries.
