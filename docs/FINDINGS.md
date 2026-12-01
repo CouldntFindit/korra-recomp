@@ -6021,6 +6021,11 @@ out of scope).
   fed while frames flow and starves with them.
 - No runtime path changed: `KORRA_TPROBE` is inert unless set, so the default
   build's behaviour is the one every earlier run validated.
+- Selftest/guard (re-run 2026-12-01 after the block, by the orchestrator):
+  `scripts\run_selftest.ps1` 60 passed / 0 failed; `tools\check_content.py`
+  exit 0; `tests\check_content_selftest.ps1` 7/7. This closes the gap the
+  original block left: it cited no selftest despite the new
+  `src/host/thread_probe.c`.
 - Not run (no device, by design): install, touch, lifecycle HOME -> resume, and
   the device 1 ms-poll A/B.
 
@@ -6053,15 +6058,17 @@ Consequences:
   in the main entry: 21-24 ms frames, main thread 16-19 % on-CPU, 34 waits,
   `-Fast` neutral.
 
-**Owner decision (2026-12-01).** Accept the boot/menu split as the deliverable
-for this block: 21-24 ms frames, main thread 16-19 % on-CPU, process 1.3-1.4
-cores across 24 threads, 34 engine waits per frame, `-Fast` neutral (dt -2.07 ms,
-SE 1.69). The play area stays **blocked and documented** - intermittent `Continue`
-load livelock (pool 93-94), 1 pass in 4 runs, and the one pass sampled
-324-747 ms frames rather than the 17.5-25 ms first area. No further CPU runs in
-this block; translation work is closed, the Stage 2 inventory is above and needs
-no relift, and the pool fault (writer unnamed, guard Android-only) is the next
-owner of the play-area question.
+**Worker recommendation (2026-12-01, pending the owner's decision).** The
+boot/menu split is the only reproducible sample this block produced: 21-24 ms
+frames, main thread 16-19 % on-CPU, process 1.3-1.4 cores across 24 threads,
+34 engine waits per frame, `-Fast` neutral (dt -2.07 ms, SE 1.69). The session
+recommends accepting it as the deliverable and leaving the play area **blocked
+and documented** - intermittent `Continue` load livelock (pool 93-94), 1 pass in
+4 runs, and that pass sampled 324-747 ms frames rather than the 17.5-25 ms first
+area. No further CPU runs were made in this block; translation work is closed,
+the Stage 2 inventory is above and needs no relift, and the pool fault (writer
+unnamed, guard Android-only) is the next owner of the play-area question. The
+owner's acceptance is not recorded here; only the owner may record it.
 
 ### Addendum 3 (same session) - the 3x90 s window, and where the stall's CPU actually is
 
