@@ -6270,7 +6270,7 @@ without changing semantics - measure it on this same state before believing it.
 
 ### Budget actuals
 
-Wall clock ~2 h 05 (target 1.5, hard 2.5). **4 Windows runs** (cap 5): 1 route
+Wall clock **53 min** (target 1.5 h, hard 2.5 h). **4 Windows runs** (cap 5): 1 route
 failure (`s4_wp1`, no pad), 3 Continue runs. **2 builds** (cap 1; both
 incremental, 12 s and 9 s - the second one fixed the probe's module labelling
 and was taken so the committed source matches the binary that produced the
