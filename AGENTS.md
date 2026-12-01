@@ -733,3 +733,15 @@ Append only; newest last. Format: date — attempt — outcome — next idea.
   `thread_census` stops at 24 (`printed < 24`); read that cap as a cap. The
   census also counts Windows thread-pool workers (`0x7A1CC`) and the host's own
   probe threads, so a guest-thread count needs the EIP list, not the entries.
+- 2026-12-01 - "a longer machine-lock parking timeout cuts the WaitOnAddress
+  storm" - **no, and the storm is not the timeout.** `native32.c:110` parks
+  `WaitOnAddress(&g_tk_serving, &cur, 4, 1)`; `:127` already pairs it with
+  `WakeByAddressAll` on every unlock that has a queued ticket, and
+  `WakeOnAddress`'s compare (against `cur` re-read at `:107`) makes a missed
+  wake impossible, so a longer timeout only slows the backstop. Measured on the
+  same Continue route with `MACH_PARK_MS=16` (one local pcrecomp constant,
+  reverted): 2 stalls + 1 pass in 3 runs (baseline 2+1), 23.9-25.9 parked
+  threads per stall sample (baseline 23.7-28.6), stall frame medians 2957/3905
+  ms (baseline 4205/1017). The queue is never empty in this state, so every
+  hand-over wakes all 20-30 waiters regardless of the timeout. Next: the Stage 2
+  spike (plan 5.3), not a lock parameter.

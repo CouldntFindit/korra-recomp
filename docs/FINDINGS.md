@@ -6282,3 +6282,107 @@ attributed to threads by this probe); whether a longer `WaitOnAddress` timeout
 changes the rate; whether the pass's HUD was gameplay or the tutorial's first
 prompt; the device side (no phone, by design); whether the four
 destroyed-slot workers ever matter (they are idle in both pass and stall).
+
+## 2026-12-01 (parking-timeout session) - a 16 ms machine-lock park changes nothing: the wait storm is the hand-over, not the timeout
+
+Session scope: Windows oracle only (no phone attached). HEAD `8e170b5` verified
+by subject; `stage1-poolprobe` untouched and not merged; no host source change,
+no lifted code touched, no gate tick. One local pcrecomp experiment
+(`runtime/native32/native32.c`, uncommitted, reverted after measurement; the pin
+is back at `09b3465`), one Windows rebuild (17 s, incremental), three Continue
+loads. Probe source (`src/host/wait_probe.c`) read only.
+
+### Step 0 - the park/wake pair, from the source
+
+`mach_lock` (FIFO ticket, recursive per thread):
+
+| line | code |
+|---|---|
+| 105 | `LONG t = InterlockedIncrement(&g_tk_next) - 1;` |
+| 106-108 | spin loop while `g_tk_serving != t`; `LONG cur = g_tk_serving;` re-read every iteration |
+| 109 | `if (spin < MACH_SPIN) YieldProcessor();` |
+| **110** | **`else WaitOnAddress((void*)&g_tk_serving, (void*)&cur, sizeof cur, 1);`** - the 1 ms parking |
+| 115-127 | `mach_unlock`: `InterlockedIncrement(&g_tk_serving)` then **`if (g_tk_next != g_tk_serving) WakeByAddressAll((void*)&g_tk_serving);`** |
+
+The paired wake is **already present** and stronger than a `WakeByAddressSingle`:
+every unlock with a queued ticket wakes every waiter on the address. No wake was
+added - a Single could wake a non-head waiter and leave the head to its timeout.
+
+**Can a lengthened timeout cause a missed wake? No.** `WaitOnAddress` is a
+compare-and-wait: it blocks only if the value at `&g_tk_serving` still equals
+`cur`, which line 107 loaded in the same iteration, and line 106 re-tests
+`serving == t` on every wake. A hand-over that lands between the read and the
+block makes the compare fail and returns at once; a queued waiter has already
+incremented `g_tk_next` at line 105, so `g_tk_next != g_tk_serving` (line 127) is
+true for its whole stay and the wake is always sent. The timeout is only the
+backstop for a waiter whose hand-over happened before it blocked, which the
+compare already covers. Lengthening it can add *latency* only if `serving` never
+advances - i.e. when the lock is held by slow work, in which case 1 ms and 16 ms
+behave the same.
+
+### Step 1 - the one change
+
+`MACH_PARK_MS 16` (one named constant, the shipping 1 ms unchanged in the pin)
+and line 110 uses it. `build\korra_recomp.exe` rebuilt incrementally (1 of 102
+TUs, exit 0), SHA-256 `51287CF1...2247636`, copied to `build\run_park16.exe` so
+later builds could not move the binary under the runs. The engine imports
+`timeBeginPeriod`/`timeEndPeriod` (`work/triage.json`), so the in-process timer
+resolution is 1 ms and 16 ms is a real 16x reduction of the backstop rate, not a
+no-op behind a 15.6 ms tick. Boot validated on run 1 before any load result was
+read: title at t=45 s, main menu t=72 s, Continue screen t=75 s.
+
+Route: `KORRA_KEYS=1` + OCR-gated VK_RETURN (the host maps Return to pad A) -
+title marker, auto-save notice, pad notice, "Story Mode", "Resume the game" -
+3 s cadence, full-screen capture, OCR text kept per shot in `build\park16_N_ocrM.png.txt`.
+Same env as the wait-target session: `KORRA_PERF/TPROBE/TRACE_SCENE/WAITPROBE`,
+`WAITPROBE_MS=20000`, `WAITPROBE_FPS=2`, `KORRA_PAD=1`.
+
+### Step 2 - three Continue loads (300 s cap)
+
+| run | log | result | load | tick/s (last 40 s) | frame dt, last 40 s | `WaitOnAddress` threads per STALL sample |
+|---|---|---|---|---|---|---|
+| park16_1 | `build\park16_1.log` | **pass** | LOADING t=78 -> HUD t=99 (21 s) | median 22 (16-25) | median **46 ms**, max 62 ms (29 samples) | none (no stall block; heartbeats only) |
+| park16_2 | `build\park16_2.log` | **stall** | LOADING ~t=240 | median 0 (0-4) | median **2957 ms**, max 5965 ms (5 frames) | **23.9** mean, 22-28 (23 snapshots) |
+| park16_3 | `build\park16_3.log` | **stall** | pool 90->93 by t~250 | median 0 (0-2) | median **3905 ms**, max 6054 ms (7 frames); run max 9006 ms | **25.9** mean, 22-28 typical (35 snapshots; one block's lines interleaved) |
+| baseline (wait-target) | wp2 / wp3 / wp4 | 2 stall, 1 pass | LOADING 234-238 | pass 1 (0-3); stalls 0-1 | pass 1348 ms; stalls **4205 / 1017 ms** (run max 7663 / 3774) | stalls **23.7** (17-27), **28.6** (20-53) |
+
+The stall table is the same as the baseline: terminal `tick=0/s`, `natcalls=0`,
+main-thread EIP all in `WaitForSingleObject`, 22-28 threads parked in
+`ntdll+0x7A19C`, `pool 94` (run 3 reached 93 by the end of its window). The
+16 ms timeout did not move the parked-thread count or the stall rate, which is
+what the mechanism predicts: `WakeByAddressAll` fires on **every** hand-over
+while a ticket is queued, so the 20-30 waiters are woken by the hand-over, not by
+the timeout; the timeout only changes how often a thread that was *not* woken
+re-checks, and in this state the queue is never empty.
+
+Nothing was promoted. The one pass is real progress (21 s load, 22 fps vs the
+baseline pass's 1 fps crawl) but it is 1 of 3, exactly the baseline's rate, and
+the baseline's own pass/stall spread is this wide; with n=3 it is not
+attributable to the change. No missed wake, no never-waking wait: every run's frame
+count advanced every few seconds and the wait-probe object table stayed the same.
+The worst frame seen (9.0 s) is inside the tail the baseline stall runs already
+show (7.7 s max), not a new hang class.
+
+**Decision: record the negative** (decision-table row 2). The lock's parking
+timeout is not the wall; the wall is the hand-over rate (every bridge crossing
+releases and retakes the machine, and every release wakes the whole queue). The
+local change was reverted (`pcrecomp` clean at `09b3465`, line 110 back to `1`);
+`build\korra_recomp.exe` restored from the pre-change `build\run_cpu.exe`
+(SHA-256 match `6BEA531E...`).
+
+### Step 3 - the next step this leaves: a Stage 2 spike, not a lock tweak
+
+Written into `performance_plan.md` §5.3 (spike) and §9 (the pitfall this run
+adds). No Stage 2 code here, per the session's stop rule.
+
+### Budget actuals
+
+Wall clock **78 min** (target 90, hard 150). **3 Windows runs** (cap 5), **1
+build** (cap 2, pcrecomp TU + link, 17 s), **1 commit**. No host change, so no
+selftest rerun was due (last 60/60 stands). pcrecomp experiment reverted.
+
+**Not verified:** whether the 16 ms arm's single 22 fps pass repeats (2 more
+runs would be needed for even 50 % power against a 1/3 rate); whether a
+`WakeByAddressSingle`-with-ticket-map hand-over (a redesign, out of scope here)
+would change the wake traffic; the per-thread CPU split of the 1.4-2.5 cores;
+the device side (no phone, by design).
