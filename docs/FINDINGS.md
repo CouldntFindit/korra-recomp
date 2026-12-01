@@ -6062,3 +6062,36 @@ load livelock (pool 93-94), 1 pass in 4 runs, and the one pass sampled
 this block; translation work is closed, the Stage 2 inventory is above and needs
 no relift, and the pool fault (writer unnamed, guard Android-only) is the next
 owner of the play-area question.
+
+### Addendum 3 (same session) - the 3x90 s window, and where the stall's CPU actually is
+
+**The three specified 90 s windows**, sliced from the three control runs already
+on disk (`t <= 90 s`; no new runs, no owner-ruling change). A 90 s window holds
+~33 s of boot/menu and ~50 s of the CRIWARE/title state:
+
+| run (env) | seconds boot / idle / parked | boot: dt, main, proc | idle: dt, main, proc |
+|---|---|---|---|
+| no pad | 33 / 54 / 0 | 22.6 ms, 3.8 ms (17.9 %), 29.8 ms | 240.8 ms, 32.2 ms (13.6 %), 346.1 ms |
+| `KORRA_PAD=1`, no press (+ timer control) | 31 / 44 / 3 | 21.4 ms, 3.5 ms (17.0 %), 29.6 ms | 632.5 ms, 77.0 ms (11.2 %), 957.1 ms |
+| `KORRA_PAD=1 KORRA_PAD_AUTO=1` | 33 / 52 / 0 | 21.4 ms, 3.3 ms (16.2 %), 28.7 ms | 328.7 ms, 53.2 ms (13.8 %), 495.3 ms |
+
+The three agree on the boot/menu state (21.4-22.6 ms, main 16-18 % of the frame,
+proc 1.3-1.4 cores); they differ only in how much of the title/attract state the
+window catches, which is why the 90 s spec and a play-area sample cannot be the
+same measurement on this build (the title appears at ~55-66 s).
+
+**Correction to this session's own inference.** I described the stalled
+`Continue` load as burning ~1.4 cores "in lifted code". The thread census in the
+same logs says otherwise: across 260 censuses (~3,000 thread samples) only **6**
+EIPs land in host code (`host+0x...`); every listed guest thread - and the main
+thread - sits in `ntdll.dll+0x7837C` / `+0x7A1CC` / `+0x7890C` / `+0x7869C`
+(waits and critical-section contention) or `win32u.dll+0x330C` (the message
+pump). So the stall's CPU is in the wait/lock layer, not in lifted code, and
+`natcalls=0` in those seconds means no bridged call was made - not that guest
+code was spinning. (Census caveat: lines interleave with other threads' output,
+the two-write hazard again, so thread counts read 0-24 on a line.)
+
+**The screen captures are not the cause.** `present-slow` (Present >= 50 ms)
+appears in every state, including the no-snapshot control: 69 events up to
+775 ms in `s1_nopad`, 101-132 events up to 879 ms in the OCR runs. The captures
+add load but do not create the blocking Present.
