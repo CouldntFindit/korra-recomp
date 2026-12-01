@@ -6576,3 +6576,117 @@ whether D3D9's 325-713 µs/call in the stall is its internal lock, Present, or
 the driver; the arena allocator's per-second rate (no instrument counts
 allocations per second); one run per state is not a repeatability claim for the
 load/stall split (34-36 healthy seconds per run is).
+
+## 2026-12-01 (Stage 2 step 1) - the TLS register file is mechanically correct and 33 % slower on the Windows oracle: built, measured, reverted
+
+Session scope: Windows oracle only (0 device runs by design; `adb devices` listed
+no device), HEAD `b10303f` verified by subject, `stage1-poolprobe` untouched and
+not merged, no lifted or guest code touched, no gate tick. One pcrecomp
+experiment (`korra-base` working tree, **reverted unmerged**; pin clean at
+`09b3465`), one successful clean rebuild, two Windows runs. No Korra-00xx was
+added because the change did not survive its own A/B.
+
+### The change (reverted; ~20 lines, re-appliable from this description)
+
+Step 1 of plan 5.3: the register file becomes per thread, the ticket stays.
+
+- `recomp_types.h`: a `RECOMP_TLS` macro (`__declspec(thread)` on MSVC,
+  `__thread` on gcc/clang) applied to the register-file declarations (`g_eax`
+  .. `g_ebp`, `g_st`, `g_fp_top`, `g_fpu_cw`, `g_seg_*`, `g_fs_base`,
+  `g_gs_base`, `g_mm`, `g_xmm`, `g_mxcsr`, `g_cur_func`); `g_flag_k/a/b/cf`
+  changed from a `selectany` definition in the header to an `extern RECOMP_TLS`
+  declaration (a TLS definition cannot be selectany, so the storage moved to
+  `native32.c`).
+- `native32.c`: the same `RECOMP_TLS` on every definition, the four `g_flag_*`
+  defined once there, `mstate` reduced to `{ int depth; }`, and `mach_enter`/
+  `mach_leave` no longer call `regs_load`/`regs_save` at depth 0 - the first
+  claim on a thread is the attach and sets `g_esp`/`g_fs_base`/`g_fpu_cw`/
+  `g_mxcsr` in that thread's own block. `regs_save`/`regs_load` stay for
+  `cb_run`, which genuinely saves and restores around a guest call made from
+  native code. The ticket code (`mach_lock`/`mach_unlock`, `g_tk_*`) is
+  byte-identical.
+- No relift: `recomp_types.h` reaches the registers only through the
+  `#define eax g_eax` aliases, and the only address-taking sites in the
+  generated tree are 28 `&g_xmm[i]` arguments to `recomp_pcmpistri`, which are
+  this thread's own block under TLS and need no regeneration.
+
+Scope check for the record: **28 address-taking sites exist** (all `&g_xmm[0]`
+/ `&g_xmm[1]` passed as `const uint8_t *`), so the earlier "no generated TU takes
+a register address" is true only for the integer registers. TLS keeps those
+addresses valid, so it was not a relift argument either way.
+
+### The measurement (the reason it is not in the tree)
+
+Same OCR Continue route, same env (`KORRA_PERF`/`TPROBE`/`TRACE_SCENE`/
+`LOCKPROBE`/`PAD`/`KEYS`), 300 s cap. Menu seconds = `tick >= 25/s` with
+`n >= 5` frames in the second, from `[thr]`; `rel`/`gap` from `KORRA_LOCKPROBE`
+(machine released / held).
+
+| arm | binary (SHA-256) | menu s | dt median | main median | rel / gap ms/s | load |
+|---|---|---|---|---|---|---|
+| lock2 (prior) | `9273D7CA` pre-TLS | 35 | 19.80 ms | 4.10 ms | 20,536 / 1,631 | stall |
+| lock3 (prior) | `9273D7CA` pre-TLS | 36 | 20.30 ms | 4.60 ms | 20,254 / 1,660 | stall |
+| **A** s2s1_a | `9273D7CA` pre-TLS | 43 | **20.50 ms** | 2.80 ms | 19,589 / 1,439 | stall, pool 93 -> 94 |
+| **B** s2s1_b | `0F6130E6` TLS regs | 37 | **27.00 ms** | 4.80 ms | 21,074 / 1,653 | stall, pool 94 |
+
+The identical-binary spread on the menu `dt` median is **0.7 ms** (19.80 /
+20.30 / 20.50 over three runs). The TLS arm is **+6.5 ms (+32 %)** - nine times
+that spread - so this is the decision table's "differs beyond spread" branch.
+
+Both arms boot, render the menu, reach LOADING and stop at pool 94 with
+`tick = 0/s`; no fault, no exit, nothing in the log differs except the timing.
+The TLS arm is slower, not broken: the main thread's own CPU barely moved
+(3.79 -> 4.49 ms mean), the guest span between bridged calls rose (`gap`
+1,439 -> 1,653 ms/s, +15 %) and the lock re-entry inside calls rose with it
+(`rel` 19,589 -> 21,074). That is the shape of "every lifted stretch costs more",
+spread over all guest threads, which the frame pays through the convoy - not the
+shape of a lock-ordering or state bug.
+
+Why that cost is expected on this host: MSVC x86 compiles `__declspec(thread)`
+to a `_tls_index` lookup (roughly four instructions and two dependent loads) per
+access, and it can no longer keep a guest register in a host register across a
+function body. The binary grew 138 -> 218 MB, consistent with a few extra
+instructions on every one of the millions of register references in the lifted
+tree. On arm64 `__thread` is `mrs tpidr_el0` + one load, so the device number
+would not be this one - but that is unmeasured here, and a change whose only
+measurement is a 32 % regression on the platform we *can* measure is not a step
+forward. Reverted.
+
+### What this leaves for Stage 2 step 1 (the design consequence)
+
+Storage *behind a TLS variable* is the wrong shape for this translation model.
+The register block has to be reached without a per-access TLS lookup:
+
+1. **a per-thread CPU block addressed through a base the compiler can keep**
+   (a global pointer swapped once per crossing costs one store instead of the
+   40-word `regs_load`/`regs_save`, and `[base+off]` is one load - but it is not
+   thread-safe without the ticket, so it is an oracle-only intermediate), or
+2. **a reserved host register pointing at the CPU block** (`[rX+off]`, one
+   instruction, the XenonRecomp/Unleashed shape) - a codegen change in the
+   lifter, i.e. a relift, which the earlier scope check made look unnecessary
+   and this measurement makes necessary, or
+3. **`RECOMP_LOCAL_REGS`** (per-function local registers, exists in the header,
+   off): the cheapest thing to try next, no new storage class, but it changes
+   the cross-function register contract and must be A/B'd the same way.
+
+Do not retry the TLS-storage variant on the oracle expecting a different
+number; measure the alternative, not this one.
+
+### Budget actuals
+
+Wall clock **~125 min** (target 90, hard 150). **2 Windows runs** (A baseline,
+B TLS), 0 device runs. **2 builds**: one clean rebuild that died at
+`recomp_0052.c` (`C1085`, disk full - `pagefile.sys` had grown to 41.5 GB of a
+475 GB disk; 0.96 GB of my own artifacts and the `obj-trace`/`obj-fast` caches
+were cleared to continue) and the clean rebuild that produced the measured TLS
+binary (4 jobs, ~40 min). **1 commit** (this record); **0 pcrecomp commits** -
+working tree reverted, pin `09b3465`, `git status` clean. Shipping binary
+restored from `run_s2s1_base.exe` by SHA (`9273D7CA`), selftest **60/60**,
+content guard clean, save set unchanged (`GameData.dat` 7,856 B,
+`SystemData.dat` 16 B).
+
+**Not verified:** the device (no phone attached; 0 runs by design) and therefore
+whether arm64 `__thread` is cheap enough to reconsider; the exact instruction
+overhead per lifted access (inferred from the 138 -> 218 MB growth, not
+disassembled); whether the load/stall rate differs (both arms stalled once, n=1
+each); D3D9's share of the regression; ticket removal; atomics; the queue.

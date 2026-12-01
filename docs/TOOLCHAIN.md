@@ -54,6 +54,15 @@ What the patch series buys us (from its own subjects):
 | **Korra-0003b** (ours, `e887ef2`) | `recomp_types.h` only: `recomp_bsf32`/`recomp_bsr32` return 0 with the zero-source flag set instead of shifting a zero operand forever (`while (!(v & 0x80000000u)) v <<= 1;`). Measured at function level: the old body does not return, the new one answers 0. **No relift** - recompile only |
 | **Korra-0010** (ours, `09b3465`) | `recomp_types.h` only: `CPUID_impl` on a non-MSVC host emulates leaf 0/1/7/0x80000000/0x80000001/0x80000002-4/0x80000006 instead of doing nothing. The no-op left the guest's registers at their inputs, so leaf 0 reported max-leaf 0, leaf 1 was skipped and every feature query answered 0 - which made Korra's framework start abort at `0x847BDE` with `0x4C` ("this CPU has no SSE") before its first 3 MB pool create. Advertises SSE..SSE4.2 + POPCNT, no CX16/AVX. **No relift** - recompile only. On-device: framework start 3, first `Present` |
 
+**Not in the pin - measured and reverted.** A `Korra-0011` TLS register file
+(`RECOMP_TLS` on every register-file declaration, `mstate` reduced to a depth,
+`regs_load`/`regs_save` gone from the bridge, ticket untouched) was written,
+built and measured on 2026-12-01: mechanically correct, but the menu-state frame
+median went 20.50 -> 27.00 ms against a 0.7 ms identical-binary spread, so it
+was reverted unmerged and the pin is unchanged. The record and the design
+consequence are in `docs/FINDINGS.md` (2026-12-01 Stage 2 step 1). Reproduce the
+revert with `git status` in this tree: it is clean at `09b3465`.
+
 ## Local environment
 
 | Item | State |

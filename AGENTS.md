@@ -760,3 +760,20 @@ Append only; newest last. Format: date — attempt — outcome — next idea.
   325-713 us in the stall, absolute ms/s rising while its rate falls 18-40x).
   Next: the phased Stage 2 plan (register file -> atomics -> ticket removal ->
   tables in that order), not a table fix.
+
+- 2026-12-01 — "the register file can just become `__declspec(thread)`" — **mechanically
+  correct, 32 % slower on the oracle; reverted.** The full change (RECOMP_TLS on
+  every register-file declaration, `mstate` reduced to a depth, no
+  `regs_load`/`regs_save` at the crossing, ticket untouched) boots, renders the
+  menu, reaches LOADING and stops at pool 94 with no fault - but the menu-state
+  frame median goes **20.50 -> 27.00 ms** (+6.5) against an identical-binary
+  spread of **0.7 ms** (19.80/20.30/20.50 over three runs). `main` 3.79 -> 4.49
+  ms, `gap` 1,439 -> 1,653 ms/s, `rel` 19,589 -> 21,074: every lifted stretch
+  costs more, spread over all threads. Cause: MSVC x86 resolves
+  `__declspec(thread)` through `_tls_index` on every access and can no longer
+  keep a guest register in a host register; the binary grew 138 -> 218 MB. Next:
+  reach the CPU block through a base the compiler can keep (reserved host
+  register -> relift; or a swapped pointer; or `RECOMP_LOCAL_REGS`), not through
+  TLS storage. Scope correction: 28 `&g_xmm[i]` address-taking sites exist in
+  the generated tree (harmless for TLS, but "no register address is taken" was
+  only true of the integer registers).
