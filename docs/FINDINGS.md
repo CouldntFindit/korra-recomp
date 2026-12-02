@@ -6977,3 +6977,18 @@ timeout mid native compile and rerun to completion in 4m22s, the same build).
   `debug.korra.perf=1`, `memtrace=1`, `fps=30` are still set, and the app may
   still be foregrounded (the driver's force-stop likely never reached it) -
   clear both when the phone is back on adb.
+
+### Addendum (same day, phone back on adb) - run 2's stranded log recovered
+
+The phone re-enumerated after a replug. `files/log.txt` pulled as
+`logs/bdisp2_log.txt` (SHA-256 `0314D3A3...`, distinct from run 1's
+`B620BBB3...`): `guest: entry 0x0077C3B7, dispatch 37327 functions` (never
+`guest: STUB`), the same proof line as run 1 -
+`[import] d3d9:5 esp=0xC00FEF90 ebp=0xC00FF434 f=0x007597C0`, the call-site
+pair, not the stale entry pair - and **zero `[crash]` lines** (116 `[perf]`
+seconds, last t=120 s; the driver's pidof read the process alive to 150 s).
+Run 2 is therefore log-proven as well: both arm-B runs passed the t=4 s call
+with the stale read gone, and the "run 2 log not in hand" item is closed. The
+app was force-stopped and `debug.korra.perf`/`memtrace` returned to 0; saves
+re-checked after run 2: `GameData.dat` **7,856 B** (rewritten 21:53 by run
+2's own Continue load), `SystemData.dat` **16 B**. No new runs were made.
