@@ -31,6 +31,7 @@ android {
                     "-DKORRA_LINK_GUEST=${project.findProperty("korraLinkGuest") ?: "OFF"}",
                     "-DKORRA_WITH_DXVK=${project.findProperty("korraWithDxvk") ?: "OFF"}",
                     "-DKORRA_DXVK_SOURCE=${project.findProperty("korraDxvkSource") ?: ""}",
+                    "-DKORRA_LOCAL_REGS=${project.findProperty("korraLocalRegs") ?: "OFF"}",
                 )
                 cppFlags += listOf("-std=c++17", "-fno-exceptions", "-fno-rtti")
             }

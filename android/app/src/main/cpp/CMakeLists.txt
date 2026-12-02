@@ -22,6 +22,7 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
 option(KORRA_LINK_GUEST "Link the lifted guest C and the Android host" OFF)
 option(KORRA_WITH_DXVK "Link a prepared dxvk-native tree" OFF)
+option(KORRA_LOCAL_REGS "Compile the lifted guest with per-function local integer registers (Stage 2 step 1b A/B)" OFF)
 
 # android/app/src/main/cpp -> repository root
 get_filename_component(KORRA_REPO_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/../../../../.." ABSOLUTE)
@@ -107,6 +108,12 @@ if(KORRA_LINK_GUEST)
         endif()
     endforeach()
     target_compile_definitions(korra_guest PRIVATE KORRA_ANDROID=1)
+    # Stage 2 step 1b A/B: per-function local integer registers instead of the
+    # global register file. Compile-time only (macros in recomp_types.h); the
+    # ticket logic is untouched. OFF by default; flip with -PkorraLocalRegs=ON.
+    if(KORRA_LOCAL_REGS)
+        target_compile_definitions(korra_guest PRIVATE RECOMP_LOCAL_REGS)
+    endif()
     target_link_libraries(korra PRIVATE korra_guest)
     # AAudio (API 26+): the M4 output stage. korra_guest is an OBJECT library,
     # so the library belongs on the final target.
