@@ -1,6 +1,11 @@
 # Builds the Windows host (32-bit, MSVC x86) without CMake.
 #
-#   powershell -ExecutionPolicy Bypass -File scripts\build_host.ps1 [-Clean] [-Jobs 8] [-Trace] [-Fast]
+#   powershell -ExecutionPolicy Bypass -File scripts\build_host.ps1 [-Clean] [-Jobs 8] [-Trace] [-Fast] [-LocalRegs]
+#
+# -LocalRegs builds into build\obj-localregs with -DRECOMP_LOCAL_REGS (each
+# lifted function works on local register copies, written back at every exit
+# and around every call; no TLS storage, no ticket change). It is a separate
+# object tree on purpose: the flag changes codegen in every generated TU.
 #
 # -Trace builds a separate object tree (build\obj-trace) with -DRECOMP_TRACE,
 # which turns on the runtime's per-entry diagnostics (--calltrace, --firsthit,
@@ -18,7 +23,8 @@ param(
     [switch]$Clean,
     [int]$Jobs = 8,
     [switch]$Trace,
-    [switch]$Fast
+    [switch]$Fast,
+    [switch]$LocalRegs
 )
 $ErrorActionPreference = "Stop"
 
@@ -36,9 +42,11 @@ if (-not (Test-Path (Join-Path $gen "recomp_dispatch.c"))) {
 $obj = Join-Path $root "build\obj"
 if ($Trace) { $obj = Join-Path $root "build\obj-trace" }
 if ($Fast) { $obj = Join-Path $root "build\obj-fast" }
+if ($LocalRegs) { $obj = Join-Path $root "build\obj-localregs" }
 $exe = Join-Path $root "build\korra_recomp.exe"
 if ($Trace) { $exe = Join-Path $root "build\korra_recomp_trace.exe" }
 if ($Fast) { $exe = Join-Path $root "build\korra_recomp_fast.exe" }
+if ($LocalRegs) { $exe = Join-Path $root "build\korra_recomp_localregs.exe" }
 if ($Clean -and (Test-Path $obj)) { Remove-Item -Recurse -Force $obj }
 New-Item -ItemType Directory -Force -Path $obj, (Join-Path $root "build") | Out-Null
 
@@ -76,6 +84,7 @@ $cl = @(
     # so no flag written by another thread can be cached across a loop.
     $(if ($Fast) { "/DRECOMP_MEM_QUAL=" } else { "" }),
     $(if ($Trace) { "/DRECOMP_TRACE" } else { "" }),
+    $(if ($LocalRegs) { "/DRECOMP_LOCAL_REGS" } else { "" }),
     "/I`"$root\src\host`" /I`"$gen`" /I`"$pcrecomp\runtime\recomp32`" /I`"$pcrecomp\runtime\native32`"",
     "/Fo`"$obj\\`"",
     "@`"$rsp`""
@@ -84,6 +93,7 @@ $cl = @(
 $libs = "kernel32.lib user32.lib gdi32.lib advapi32.lib shell32.lib ole32.lib oleaut32.lib winmm.lib dbghelp.lib synchronization.lib powrprof.lib"
 $map = Join-Path $root "build\korra_recomp.map"
 if ($Fast) { $map = Join-Path $root "build\korra_recomp_fast.map" }
+if ($LocalRegs) { $map = Join-Path $root "build\korra_recomp_localregs.map" }
 $link = "link /nologo /OUT:`"$exe`" /SUBSYSTEM:CONSOLE /DYNAMICBASE:NO /FIXED /BASE:0x60000000 /STACK:16777216 /MAP:`"$map`" `"$obj\*.obj`" $libs"
 
 $script = Join-Path $root "build\build.cmd"
