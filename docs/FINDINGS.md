@@ -6992,3 +6992,119 @@ with the stale read gone, and the "run 2 log not in hand" item is closed. The
 app was force-stopped and `debug.korra.perf`/`memtrace` returned to 0; saves
 re-checked after run 2: `GameData.dat` **7,856 B** (rewritten 21:53 by run
 2's own Continue load), `SystemData.dat` **16 B**. No new runs were made.
+
+## 2026-12-02 (atomics session) - Step 0 site inventory closed, Korra-00xx mapping specified, STOP: the mapping needs a relift, so nothing was changed, built, or run beyond the selftests
+
+Scope: HEAD `6a4f49e` verified by subject, tree clean, `main...origin/main`
+0/0; pcrecomp read-only at pin `4e13127` (no pcrecomp commit); phone present
+on adb (presence check only); ticket/queue/pool-guard untouched; no relift;
+no host build; no game runs. Allowed-paths docs only.
+
+### Step 0 - the exact site list (lifted tree `src/recomp/gen`, 76 TUs; pin `4e13127`)
+
+Static guest-VA inventory from the `/* 0xVA: ... */` lift comments (alias
+bodies make instances exceed VAs; Korra-0002's "162 sites" was the
+pre-recatalog instance count - 177 now, after Korra-0008's +298 functions):
+
+| op | unique guest VAs | lifted instances | sizes | lock prefix |
+|---|---|---|---|---|
+| `cmpxchg` | 136 | 164 | byte 59 / dword 105 (no word) | all `lock` |
+| `cmpxchg8b` | 10 | 10 | qword 10 | all `lock` |
+| `xadd` | 3 | 3 | dword 3 | all `lock` |
+| `lock inc/dec/add/sub/...` | 0 | 0 | - | none exist in the tree |
+| `xchg` mem (implicit LOCK on x86) | 117 | not separately counted | byte 59 / word 58 (no dword) | implicit |
+
+Totals: **149 locked-RMW VAs (177 instances) + 117 implicit-lock xchg-mem
+VAs. Zero plain (unlocked) cmpxchg/xadd.** Which execute under the ticket
+today: all of them by construction - every lifted instruction runs inside
+the machine ticket (`native32.c` `mach_enter`/`mach_leave` around every
+bridge crossing, back-edge yield only at depth 1 with regs saved). The
+dynamic hot-set at boot/menu/load is unmeasured (needs coverage, not run).
+
+### Current mapping (single-threaded-exact-under-ticket; no atomics, no barriers)
+
+`lift32.py`: the `lock` prefix is stripped with no barrier emitted
+(`:782-783`); `cmpxchg` emits plain-C read-compare-write with flags-as-CMP
+(`:840-850`); `cmpxchg8b` a 64-bit plain CAS with a ZF-only model
+(`:852-866`); `xadd` flags-as-ADD plus temp swap (`:868-885`); `xchg` a
+plain temp swap (`:820-826`). No `__atomic`, no `_Interlocked`, no fence
+anywhere in the emission. Correct today only because the ticket serializes
+all lifted code.
+
+Ticket refs (unchanged, re-read): FIFO ticket (`g_tk_next`/`g_tk_serving`,
+recursive per thread, `MACH_SPIN` 4096, `WaitOnAddress` 1 ms backstop,
+wake-only-on-contention); `mach_enter` (lock + `regs_load` outermost) /
+`mach_leave` (`regs_save` + unlock); the bridge releases at `:367` and
+re-takes at `:413`; Korra-0012's dispatch-time `RECOMP_REGS_OUT`
+(ICALL/ITAIL) is macro-only and ordering-neutral for atomics.
+
+Polynima mapping, re-derived as spec (not pasted): per-thread virtual CPU
+state plus guest atomics lowered to compiler builtins carrying the guest
+ISA's ordering (x86 TSO) instead of a global spinlock. Concretely here:
+locked RMW -> acquire/release RMW builtins (ARM64 `ldaxr`/`stlxr` shape);
+plain guest loads/stores stay plain in this step (still ticket-ordered);
+the TSO-vs-ARM64 reordering question for plain accesses belongs to the
+ticket-removal ticket, not this one.
+
+### Step 1 mapping spec (Korra-00xx, NOT implemented - see stop rule)
+
+Emission change in `lift32.py` + ordering wrappers in `recomp_types.h`,
+ticket untouched:
+
+- New wrapper macros (header-only, portable by construction): MSVC builds
+  lower to `_InterlockedCompareExchange8/16/64`, `_InterlockedExchangeAdd*`,
+  `_InterlockedExchange*` (exact locked instructions on x86); clang/arm64
+  builds lower to `__atomic_compare_exchange_n` (success
+  `__ATOMIC_ACQ_REL`, failure `__ATOMIC_ACQUIRE`),
+  `__atomic_fetch_add` (`ACQ_REL`), `__atomic_exchange_n` (`ACQ_REL`) -
+  the `ldaxr`/`stlxr` shape the task prescribes.
+- `cmpxchg`/`cmpxchg8b`/`xadd`/`xchg`-mem emissions call the wrappers;
+  flag computation stays exactly as today (same observed old/acc pair),
+  so depth-1 flag images are bit-identical.
+- `cmpxchg8b` alignment caveat: an 8-byte guest atomic on a sub-8-aligned
+  VA falls back to a libatomic lock on ARM64 (correct, slower) - count
+  and align in the relift validation.
+- Depth-1 identity argument: ticket still held means no concurrent guest
+  thread, so the builtins observe the same snapshot the plain C did; only
+  codegen moves. The Step-2 gate (W1 dt/main + LOCKPROBE rel/gap within
+  spread) is what catches a codegen move.
+- Open for the ticket-removal ticket (not this one): ACQ_REL vs SEQ_CST
+  for StoreLoad-strict litmus, and plain-access ordering on ARM64.
+
+### Stop rule fired: needs relift - nothing changed
+
+The emission is inline C with no macro indirection a header-only patch
+could hook, so any implementation regenerates all 37,327 functions
+(reference: Korra-0006 relift 37,029/37,029). Per the task ("if a relift
+is required, stop and report instead of relifting on your own") no
+pcrecomp change was made, no Korra-00xx number consumed, no build
+started (0 of 2 used), no game runs made (0 Windows, 0 device). The proof
+ladder is untouched.
+
+Build-tree note (banked for the follow-up A/B): no default-build (OFF)
+exe postdates Korra-0012 - `build\korra_recomp.exe` is Dec 1, pre-patch.
+It remains a valid OFF control because the patch compiles to identical
+code without `RECOMP_LOCAL_REGS` (same reason the step-1b arm-A APK
+stayed a valid control).
+
+### Proof lines banked (tree state, no code change)
+
+selftest **60/60** (fresh run this session); content guard **135 files
+clean**; guard selftest **7/7**. Saves/audio/lifecycle: not run (nothing
+changed to regress them).
+
+### Budget actuals
+
+One session, well under the 120 min target (no builds, no game runs).
+0 builds, 0 game runs, 1 repo commit (this record), 0 pcrecomp commits.
+Device used for presence check only.
+
+### Not verified (explicit)
+
+- The Korra-00xx emission itself (specified, not implemented) and its W1
+  + LOCKPROBE A/B.
+- The 5-run soak, save/audio/lifecycle under the mapping, pool SIGSEGV
+  interplay.
+- The dynamic hot-set of atomic VAs at boot/menu/load (static list only).
+- Ticket removal, queue, reserved base, D3D9 attribution, pool writer -
+  untouched, still out.
