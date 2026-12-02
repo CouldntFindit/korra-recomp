@@ -6797,3 +6797,48 @@ unconfirmed, no perf spread measured); reserved-register and swapped-pointer
 alternatives; ticket removal; atomics; D3D9 load-share attribution; the W3
 tutorial delta under controlled input; the 33 s abort's exact trigger
 (recorded as environmental, one sample).
+
+### Device leg (ran after the oracle PASS above - verdict: NEGATIVE, deterministic boot crash)
+
+Phone returned mid-step, so both APKs were measured after all. Arm A
+(`=OFF`, `app-debug-s2s1a.apk`, 372,344,190 B): installed, Continue route,
+150 s, alive at cap, `guest: entry 0x0077C3B7, dispatch 37327 functions`,
+146 `[perf]` seconds: `dt` mean 37.80 sd 9.20, **`guest=` (lifted residual)
+mean 2.98 sd 1.84, SE 0.15 ms** - the instrument resolves the ~0.7 ms
+decision scale, so arm B ran. Arm B (`=ON`, `app-debug-s2s1b.apk`,
+401,417,278 B, 97 `RECOMP_LOCAL_REGS` hits in its ninja file vs 0 in arm
+A's): **SIGSEGV at t=4 s, twice identically**, at the first D3D9 bridge
+call after `Direct3DCreate9`:
+
+```
+[import] d3d9:5 esp=0xC00FF438 ebp=0xC00FF460 f=0x007597C0
+[crash] signal 11 code=2 addr=0x6ef27f5014 guest_func=0x007597C0 ...
+[crash] pc=... off=0xC69E470 lr=...3CC ...
+```
+
+`llvm-addr2line` on the unstripped arm-B `libkorra.so`: pc = 
+`(anonymous namespace)::obj_of(unsigned int)` (`d3d9_android.cpp:203`),
+via `d9_a32(int)` (`:41`) - the bridge's token -> object resolution and
+guest-stack argument fetch. Registers, stack dump, fault address and ring
+are bit-identical across both crashes (only host ASLR moves); arm A passes
+the same call (esp=0xC00FEF90 ebp=0xC00FF434 there).
+
+Contract hole, proven independent of the faulting load: `RECOMP_ICALL`
+looks the target up *before* `RECOMP_REGS_OUT`, and
+`recomp_lookup_import` (`spine_android.c:684`) calls
+`ka_vtable_note_import(name)`, which reads `MEM32(g_esp)` to decide the
+ECX-vs-stack `this` convention (`d3d9_android.cpp`, `g_d9_stack_this`).
+Under `OFF`, `g_esp` is live at dispatch; under `ON`, the globals still
+hold the last `OUT` (the `[import]` line itself prints the stale pair -
+B's log shows esp=C00FF438/ebp=C00FF460, the entry values, not the
+call-site values). Any dispatch-time global-register read is stale under
+this flag. The precise faulting load (MTE-tag-like ACCERR address
+`0x6ef27f5014`) is follow-up RE work with the tombstone, not this ticket.
+
+Decision-table consequence: a host table (D3D9 bridge dispatch) breaks
+deterministically (2/2 crash vs 1/1 boot) while the oracle passes, so the
+flag does not ship; the fix belongs at the bridge-dispatch layer (take the
+`this`-convention note after `OUT`, or make dispatch register-independent)
+- a new hypothesis for a follow-up ticket, not ticket removal. Oracle PASS
+stands as translation evidence; device leg is NEGATIVE. No save/audio/
+lifecycle/device perf numbers exist for arm B (never booted).
