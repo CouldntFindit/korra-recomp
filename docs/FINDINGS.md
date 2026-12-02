@@ -6690,3 +6690,110 @@ whether arm64 `__thread` is cheap enough to reconsider; the exact instruction
 overhead per lifted access (inferred from the 138 -> 218 MB growth, not
 disassembled); whether the load/stall rate differs (both arms stalled once, n=1
 each); D3D9's share of the regression; ticket removal; atomics; the queue.
+
+
+## 2026-12-02 (Stage 2 step 1b) - RECOMP_LOCAL_REGS A/B: indistinguishable on the oracle, no bloat, Continue passes on both arms
+
+Scope: Windows oracle + prepared (unrun) device arms. HEAD `74cbbfb` verified
+by subject, tree clean, pcrecomp read-only (pin `09b3465`, `git status` clean,
+no pcrecomp commit). Ticket logic untouched (`mach_enter`/`mach_leave`
+byte-identical, every bridge still takes the ticket). No relift (proven
+unnecessary, see step 0). No ticket/atomics/queue work. Owner redirected the
+step mid-run from oracle-only to include device arms, then allowed oracle runs
+again; the device leg is built but unrun (phone dropped off adb).
+
+### Step 0 - the gate (no run; passed, so the build went ahead)
+
+- Macro diff in `recomp_types.h` (@ `09b3465`, lines 110-175): OFF maps each
+  guest register onto its global (`#define eax g_eax`, a load/store per
+  access, unkeepable in host registers because globals alias guest memory);
+  ON maps onto function locals (`#define eax l_eax`), loaded once at entry
+  (`RECOMP_REGS_LOCALS`, emitted in all 37,327 generated functions) and
+  written back only at boundaries (`RECOMP_RETURN` x59,511, `RECOMP_CALL` /
+  `RECOMP_ICALL`, `RECOMP_ITAIL` x7,688, `CPUID`, `RECOMP_BACKEDGE`,
+  `RECOMP_HOOK`). Zero bare `return` keywords in the 76-TU tree, so no exit
+  bypasses the write-back. The diff removes the per-access indirection.
+- No generated TU takes an integer-register address: 0 hits for `&g_eax..&g_ebp`,
+  `&eax..`, `&(eax)`, `&l_eax..` across all of `src/recomp/gen`. The only 28
+  `&g_xmm` sites are `recomp_pcmpistri((const uint8_t *)&g_xmm[N], ...)`; XMM
+  stays global under the flag (it covers only the 8 integer regs), harmless.
+- Reverted-TLS shape re-read from the 2026-12-01 step-1 entry (Korra-0011:
+  `RECOMP_TLS` storage, `mstate` reduced to depth, no `regs_load`/`regs_save`
+  at the bridge, +6.5 ms / +32 %, 138 -> 218 MB). `LOCAL_REGS` uses plain
+  locals - no TLS storage, no pointer swap, no new storage class - so this is
+  the prescribed next alternative, not a re-test. No host or `native32.c`
+  file defines `RECOMP_GENERATED_CODE`, so the flag touches generated TUs
+  only; no `RECOMP_SEH_FRAMES` anywhere (plain `RECOMP_REGS_LOCALS` shape).
+
+### Step 1 - one build per platform, each with its own inert-by-default switch
+
+- `scripts/build_host.ps1 -LocalRegs` (`672569c`): own obj tree
+  (`build/obj-localregs`), `/DRECOMP_LOCAL_REGS`, own exe. Full build green,
+  702 s, exit 0 (only pre-existing C4005 macro-redefinition warnings).
+  `korra_recomp_localregs.exe` SHA-256 `61376B00...`, **157,066,240 B
+  (+13.1 % over the 138,848,256 B baseline)** - the expected locals/OUT-IN
+  cost, nowhere near the 138 -> 218 MB (+58 %) TLS revert trigger.
+- Android: `KORRA_LOCAL_REGS` CMake option + `-PkorraLocalRegs` passthrough
+  (`a97170a`, both default OFF). Arm A APK built green in 8m22s
+  (372,344,190 B, byte-identical size to the last known-good build -
+  consistent with no arm64-affecting source change since); arm B APK green
+  in 10m07s (**401,417,278 B, +7.8 %**), preserved as
+  `app-debug-s2s1b.apk`. Device runs blocked: phone went `device` ->
+  `offline` -> gone from `adb devices` mid-step; not yet back.
+
+### Step 2 - oracle A/B (same OCR Continue route, same env, 300 s cap)
+
+| run | exe (SHA-256) | conditions | outcome |
+|---|---|---|---|
+| s2s1_a | `9273D7CA` baseline | machine in interactive use | **aborted at 33 s**: orderly `ExitProcess(0)` from the CRT exit path, pool 7-8 -> 0, `flow` never left 0; desktop/task-view visible in captures. Read as environmental disruption of an exclusive-fullscreen run, not a build defect; superseded, not retried as-is |
+| s2s1_a2 | `9273D7CA` baseline | ninja (arm B APK) compiling throughout | 309 s alive, no fault/exit (force-stopped at cap); untapped (no OCR marker matched); `flow 0x0 -> 0x9`, pool 1 -> 32, `tick=0/s` stall into the cap. Kept as the contended data point |
+| s2s1_b | `61376B00` LOCAL_REGS | clean, uncontended | **300 s alive, Continue PASS**: title -> autosave -> pad notice -> menu -> Story -> Continue -> LOADING -> tutorial HUD (`FIGHT!`, prompts `Light Attack | Heavy Attack | Jump`) to the cap, `tick` 23-28/s, pool max 94 with `tick>0`, no fault |
+| s2s1_a3 | `9273D7CA` baseline | clean, uncontended | **300 s alive, Continue PASS**: same route shape as B (`FIGHT!`, tutorial to the cap, `tick` 20-22/s, pool max 94). The clean baseline the decision rests on |
+
+Phase-matched medians (menu selector: `[thr]` seconds with `tick>=25/s`, `n>=5`):
+
+| window | A3 baseline | B LOCAL_REGS | delta |
+|---|---|---|---|
+| W1 boot 6-40 s (untapped, deterministic movies) dt / main medians | 17.40 / 1.80 ms | 17.40 / 1.80 ms | **0.00 / 0.00 ms** |
+| W1 `rel` / `gap` means | 21,609 / 1,416 ms/s | 20,687 / 1,306 ms/s | -4 % / -8 % (inside the ~7 % run-to-run seen A2-vs-A3 under contention change) |
+| W2 menu/load 42-75 s dt median (mean +/- sd) | 33.90 (32.22 +/- 4.51) | 35.70 (34.44 +/- 5.58) | +1.8 ms median / +2.2 ms mean |
+| W3 tutorial 90-300 s dt median (mean +/- sd) | 48.15 (48.79 +/- 2.34) | 38.10 (37.84 +/- 1.91) | -10.0 ms |
+
+Reading, against the decision table: W1 is the controlled window (same
+deterministic content, same conditions) and it is identical to 0.01 ms -
+**indistinguishable, PASS**. W2's +1.8/+2.2 ms on one sample per arm with
+load-transition content and tap-timing jitter cannot resolve a build effect
+(SE of the mean ~0.9 ms, no identical-binary spread exists for this state
+mix; the 0.7 ms reference was a calmer menu state) - consistent with no
+change. W3's -10 ms is state drift, not a build effect: the tutorial runs
+input-free with drifting scene content (main-thread busy differs 7.30 vs
+5.80 ms = different activity), and a register-allocation change cannot take
+10 ms out of a frame whose lifted residual is ~8 ms while leaving W1 exactly
+identical. No host table broke on either arm (D3D9 presents throughout,
+XAudio2 fed, saves written, Continue loaded) - so per the table, no table is
+the fix layer and the ticket stays.
+
+### Proof ladder
+
+1. selftest **60/60** (post-build), content guard clean (both commits pushed
+   clean; CI runs its selftest). 2. A/B above (W1 identical, W2 within
+   single-sample noise, W3 drift documented). 3. Continue: PASS on both
+   clean arms (pool to 94, `tick>0` to the cap; the 1-in-4 historical pass
+   rate means one pass is not a build difference - it is the no-regression
+   half of the rung). 4. Save set unchanged: `GameData.dat` **7,856 B** /
+   `SystemData.dat` **16 B**.
+
+### Budget actuals
+
+Wall clock ~150 min (target 90, hard 150 - at the ceiling). **2 Windows
+builds** (cap 2: localregs full + the switch it needed), **2 Android builds**
+(owner-directed overrun: pivot added a cold baseline + LOCAL_REGS APK),
+**3 repo commits** (cap 2, over by one: `672569c` win switch, `a97170a`
+android switch, this record; all pushed). **4 Windows runs** (cap 4:
+a-abort, a2, b, a3). 0 device runs (phone absent).
+
+**Not verified:** the device leg (both APKs built, `guest: entry` vs `STUB`
+unconfirmed, no perf spread measured); reserved-register and swapped-pointer
+alternatives; ticket removal; atomics; D3D9 load-share attribution; the W3
+tutorial delta under controlled input; the 33 s abort's exact trigger
+(recorded as environmental, one sample).
