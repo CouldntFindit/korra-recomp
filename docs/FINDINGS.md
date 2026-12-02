@@ -6842,3 +6842,138 @@ flag does not ship; the fix belongs at the bridge-dispatch layer (take the
 - a new hypothesis for a follow-up ticket, not ticket removal. Oracle PASS
 stands as translation evidence; device leg is NEGATIVE. No save/audio/
 lifecycle/device perf numbers exist for arm B (never booted).
+
+## 2026-12-02 (bridge-dispatch session) - Korra-0012 publishes registers before the import lookup: arm B boots, passes the t=4 s D3D9 call and reaches Continue; the stale MEM32(g_esp) is gone; Windows W1 identical
+
+Session scope: Windows oracle + device. HEAD `1e4391e` verified by subject,
+tree clean; device `<device-serial>` confirmed with `adb devices` before the
+work (it dropped off USB after device run 2 - see below). `stage1-poolprobe`
+untouched and not merged; ticket/atomics/queue untouched; no relift;
+`RECOMP_LOCAL_REGS` still does not ship. One pcrecomp patch (Korra-0012,
+`4e13127` on `korra-base`), one Windows run, two device runs.
+
+### Step 0 - static gate (no run)
+
+- Emission -> dispatch trace: `lift32.py` emits `RECOMP_ICALL(...)`
+  (lines 1559/1563/1570/1573); the macro (`recomp_types.h:1390`) runs its
+  lookup chain at :1396-1398, so `recomp_lookup_import(_va)` executes BEFORE
+  `PUSH32`/`RECOMP_FLAGS_OUT`/`RECOMP_REGS_OUT` (:1401-1403). That reaches
+  `ka_vtable_note_import` (`spine_android.c:684` -> `d3d9_android.cpp:212`),
+  whose `obj_of(MEM32(g_esp))` (:214) is the exact stale read: under the flag
+  `g_esp`/`g_ebp` still hold the last boundary's values, and the crashing
+  run's own `[import]` line printed the entry pair
+  (`esp=0xC00FF438 ebp=0xC00FF460`) instead of the call-site pair arm A shows.
+- `RECOMP_ITAIL` (`recomp_types.h:1419`) has the same lookup-before-OUT hole;
+  patched identically. No other dispatch-time `MEM32(g_*)` read exists:
+  `ka_obj_check` touches only host tables; `d9_a32:41`, the `this` read at
+  `d3d9_android.cpp:268` and the pool guard's `g_ebp` pair all run at shim
+  time, after `OUT`; `hle_call_guest` calls the lookup from native context,
+  where the bridge's `regs_save`/`regs_load` keep the globals live. The
+  primary fix (a) therefore sufficed; the hybrid-regs fallback (b) was not
+  needed and reserved-register/relift (c) was not started.
+- Coverage re-verified on the 76-TU tree: 59,511 `return`-bearing lines, all
+  through `RECOMP_RETURN` (**0 bare returns**), so every exit publishes the
+  locals; XMM stays global (28 `&g_xmm` sites) - harmless.
+- `/GA` is **absent** from `scripts/build_host.ps1` (cl line
+  `/O1 /MT /W1 /MP...`), recorded per the ticket; no flag change made.
+
+### The fix (pcrecomp Korra-0012, `4e13127`)
+
+`RECOMP_ICALL`/`RECOMP_ITAIL` now do `RECOMP_REGS_OUT()` before
+`recomp_lookup_import`. Under the default build `RECOMP_REGS_OUT()` is
+`((void)0)`, so the patch is invisible there; under the flag it publishes the
+call-site registers at dispatch, and the second `OUT` after the dummy-address
+push re-publishes the same unchanged locals (redundant, exact). Pin recorded
+in `docs/TOOLCHAIN.md` (`47c75c4`, pushed).
+
+Instrument near-miss, also recorded in the AGENTS ledger:
+`build_host.ps1` is incremental by `.c` timestamp only, so the first
+post-patch `-LocalRegs` build compiled **0 of 103** sources and linked a
+stale exe in 7 s. Caught before any run ("0 compiles for a header change" is
+the tell); the evidence binary is the `-Clean` rebuild (103/103, exit 0,
+436 s). The Android ninja build tracks headers correctly and needed no clean.
+
+### Windows arm (1 run, `build\run_bdisp.exe`, SHA-256 `A6BD8C4D...`,
+161,003,008 B = +2.5 % over the pre-fix localregs 157,066,240 B - the added
+`OUT` at every ICALL/ITAIL site; nowhere near the TLS +58 % revert trigger)
+
+Untapped boot, same probe env as step 1b
+(`KORRA_PERF/TPROBE/TRACE_SCENE/LOCKPROBE/PAD/KEYS`), 75 s cap. W1 = `[thr]`
+seconds t=6-40 (35 rows): **dt median 17.50 / main median 1.80 ms** vs the
+`s2s1_a3`/`s2s1_b` reference 17.40/1.80 - identical within the 0.7 ms
+identical-binary spread. Decision table: no Windows regression; the dispatch
+change stays; nothing reverted. Save set unchanged (`GameData.dat` 7,856 B,
+`SystemData.dat` 16 B).
+
+### Device leg (2 runs, arm B fixed APK `app-debug-bdisp.apk`,
+406,805,534 B, +5.4 MB = the same added `OUT`s; arm A control = the step-1b
+`app-debug-s2s1a.apk` run - under OFF the patch compiles to identical code,
+so that APK remains a valid control)
+
+**Run 1** (`logs/bdisp1_log.txt`, SHA-256 `B620BBB3...`): `guest: entry
+0x0077C3B7, dispatch 37327 functions` (never `guest: STUB`); the proof line at
+the exact call that used to fault:
+
+    [import] d3d9:5 esp=0xC00FEF90 ebp=0xC00FF434 f=0x007597C0
+
+byte-identical to arm A's call-site pair - the pre-fix arm B printed the
+stale entry pair and died here. **Zero `[crash]` lines.** Route: CRIWARE
+33 s -> attract 42 s -> notices -> main menu 69 s -> Story 74 s -> Continue ->
+tutorial HUD (`Light Attack | Heavy Attack | Jump`) 107 s -> play gestures to
+the 150 s cap, alive. Saves after the run: `GameData.dat` **7,856 B**
+(rewritten by the load), `SystemData.dat` **16 B**. `[perf]` 165 s, dt mean
+66.80 sd 32.49 (the driver's play phase inflates it; not a decision
+criterion); frames advanced every sampled second (`n=7..30`, presents
+3,130 -> 3,169 in the tail).
+
+**Run 2**: boot -> CRIWARE 31 s -> main menu 77 s -> Continue -> `LOADING`
+87 s -> blank through the cap, **alive at 150 s** (pidof + final screenshot),
+no crash observed. The Continue load stayed dark this run - the intermittent
+load livelock the guard session owns (the Windows oracle passes it ~1 of 4,
+flag-independent), not a regression signal at n=1. **The adb link dropped
+during the artifact pull**: the phone vanished from `adb devices` and
+`kill-server`/`start-server` did not bring it back (the same failure mode the
+step 1b session hit), so run 2's `log.txt` is stranded on the device and its
+`[import] d3d9:5` line and the formal no-`[crash]` grep are **not in hand**.
+Passing the t=4 s call is nonetheless proven for run 2 by the rendered menus
+alone: the pre-fix crash killed the process at t=4 s before any frame existed.
+
+Decision table: **pass** - arm B passes the t=4 s D3D9 call and reaches
+Continue with frames advancing (run 1 with full log proof, run 2
+driver-observed); no same-site crash in either run; Windows W1 identical. No
+ticket removal attempted.
+
+### Proof ladder
+
+1. selftest **60/60**; content guard clean (135 files); guard selftest 7/7.
+2. Windows W1 identical (above). 3. Device arm A (step 1b control) vs arm B
+fixed: `guest: entry`, t=4 s call passed, Continue reached (run 1 full log
+proof; run 2 log stranded). 4. Saves **7,856/16 B** unchanged on both hosts
+(arm B's first-ever boot).
+
+### Budget actuals
+
+Wall ~115 min (target 90, hard 150). 2 Windows runs allowed, **1 used** (the
+second slot unspent). **2 device runs** (run 1 complete; run 2 complete
+on-device, log stranded). **2 builds** (Windows `-LocalRegs -Clean` 436 s;
+Android arm-B APK - one gradle invocation was killed at its own 600 s tool
+timeout mid native compile and rerun to completion in 4m22s, the same build).
+**2 commits** (`47c75c4` the pin, this record).
+
+### Not verified
+
+- Run 2's log-level proof lines (stranded on the device by the adb drop).
+- Ticket removal, atomics, the queue - untouched, still out.
+- Reserved-register base / relift - not started, not needed for this fix.
+- The exact faulting load behind the pre-fix crash (`0x6ef27f5014`
+  attribution) - closed as the dispatch-ordering consequence, no further RE.
+- The pool writer / pool SIGSEGVs - remain the gate, untouched.
+- Arm-B audio qualification (the XAudio2 path ran: 2 ch float Hw voice with
+  the live callback token, 6 ch movie voice, per-movie create/destroy; the
+  `hw block` lines are verbose-gated and were not collected) and the
+  HOME/resume lifecycle - not run this session.
+- Arm-B device dt parity with arm A (route phases differ; not a criterion).
+- The device props could not be reset with the phone gone:
+  `debug.korra.perf=1`, `memtrace=1`, `fps=30` are still set, and the app may
+  still be foregrounded (the driver's force-stop likely never reached it) -
+  clear both when the phone is back on adb.

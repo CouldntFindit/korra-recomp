@@ -777,3 +777,12 @@ Append only; newest last. Format: date — attempt — outcome — next idea.
   TLS storage. Scope correction: 28 `&g_xmm[i]` address-taking sites exist in
   the generated tree (harmless for TLS, but "no register address is taken" was
   only true of the integer registers).
+
+- 2026-12-02 — Building after a `recomp_types.h` change with plain
+  `build_host.ps1 -LocalRegs` — **linked a stale exe**: the script's
+  incremental rule compares each `.c` against its `.obj` only, so a
+  header-only patch compiled "0 of 103 sources" in 7 s and relinked the
+  pre-patch objects. Caught before any run ("0 compiles for a header change"
+  is itself the tell). Any pinned-tree header change needs `-Clean` on every
+  object tree that includes it; the Android ninja build tracks headers
+  correctly and does not.
