@@ -786,3 +786,16 @@ Append only; newest last. Format: date — attempt — outcome — next idea.
   is itself the tell). Any pinned-tree header change needs `-Clean` on every
   object tree that includes it; the Android ninja build tracks headers
   correctly and does not.
+
+- 2026-12-04 - Reproducing the tapped Windows route with blind 3 s A-taps
+  (no OCR) - **walked the run into New Game**: the extra taps the OCR gate skips
+  (the baseline pressed only at 39/42/45-51/57-63/69/72, never 54/66) landed on
+  transition frames and steered the Story submenu to New Game (`flow=0x9
+  mode=2 pool=34`, the documented New-Game signature) instead of Continue
+  (pool 94), silently voiding a Continue-load soak sample. The A-tap gate is
+  load-bearing: gate on the OCR fragments that survive (`ANY BUT`,
+  `Auto-Save`, `Controller`, `Bendin`, `Resume the game`), and stop tapping
+  after the Continue tap. WinRT OCR from PowerShell 5.1 needs
+  `$sf.OpenReadAsync()` -> `IRandomAccessStreamWithContentType` ->
+  `BitmapDecoder::CreateAsync($ras)` (the projected `CreateAsync` takes a
+  stream, not a StorageFile; pwsh 7 has no WinRT projection at all).

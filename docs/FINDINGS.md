@@ -7108,3 +7108,156 @@ Device used for presence check only.
 - The dynamic hot-set of atomic VAs at boot/menu/load (static list only).
 - Ticket removal, queue, reserved base, D3D9 attribution, pool writer -
   untouched, still out.
+
+## 2026-12-04 (atomics-impl session, Windows oracle only) - Korra-0013 implemented: locked RMW through host atomics (MSVC `_Interlocked*` on x86, `__atomic` ACQ_REL/ACQUIRE on clang/arm64); relift 37,327/37,327, W1 depth-1 within noise (dt marginal, gap/rel/main flat), soak 0 crashes in the known load-limp class, saves/audio intact; ticket still held, 0 device runs
+
+Session scope: Windows oracle only, 0 device runs, 0 APKs, ticket untouched and
+still held, queue untouched, `stage1-poolprobe` not merged, no gate ticked.
+HEAD `735933c` verified by subject, tree clean, `main...origin/main` 0/0;
+pcrecomp `korra-base` clean at `4e13127` before the work. Budget: ~2 h wall
+(target 180, hard 300); **6 Windows runs (cap 6), 1 full build + the selftest
+fixture (cap 2 + 1 `-Clean` never needed - the relift rewrote every gen TU, and
+the one build was `-LocalRegs -Clean` by design); 2 commits (pcrecomp Korra-0013
+`042250b` + this record)**.
+
+### Step 0 - banked spec re-read, MSVC lowering probed first
+
+The 2026-12-02 banked spec and the emission range re-verified: `lift32.py`
+lock-strip `:782-783`, `xchg` `:820-826`, `cmpxchg` `:840-850`, `cmpxchg8b`
+`:852-866`, `xadd` `:868-885` - all inline C, no macro indirection, so **no
+header-only path existed; the full relift proceeded as specified**. The Windows
+lowering is MSVC x86 `_Interlocked*` (x86 TSO native; no ARM64 `dmb`/`casal`
+claim made in this step). Availability compile-probe on the pinned MSVC 14.44
+x86 before writing the header: `_InterlockedCompareExchange8/16/64`,
+`_InterlockedExchange8/16`, `_InterlockedExchangeAdd` all present (a 20-line
+probe .c, `/c`, no warnings). The clang arm64 path of the header was
+compile-checked only (NDK r28c clang, `--target=aarch64-linux-android35`,
+`-fsyntax-only`, exit 0) - free, as allowed; codegen (`ldaxr`/`stlxr`) **not**
+inspected, not proven.
+
+### The patch (pcrecomp Korra-0013, `042250b` on `korra-base`)
+
+`lift32.py`: the lock prefix is now *tracked*, not just stripped; locked
+`cmpxchg`/`cmpxchg8b`/`xadd` with a memory destination, and every memory
+`xchg` (implicit LOCK on x86), emit `RECOMP_CMPXCHG{8,16,32,64}` /
+`RECOMP_XADD32` / `RECOMP_XCHG{8,16,32}` wrapper calls; unlocked and `reg,reg`
+forms keep the old plain emission. `recomp_types.h`: new wrappers - MSVC
+`_Interlocked*`; clang/gcc `__atomic_compare_exchange_n` (success ACQ_REL,
+failure ACQUIRE), `__atomic_fetch_add`/`__atomic_exchange_n` (ACQ_REL); other
+compilers plain RMW. **Each wrapper returns the value a plain read observed**
+(and the CAS stores only on a comparand match), so the lifted flag pairs are the
+same `(_acc, _old)` / `(_xadd_old, _xb)` values as before - depth-1 flag images
+bit-identical by construction. Emission smoke-tested on 9 synthetic locked
+forms before the relift.
+
+### Rung 1 - relift + selftests + guard (all green)
+
+**Relift: 37,327/37,327, 0 failures, 75 files, 12,652,837 lines, 221 s** - the
+line count is *identical* to the pre-patch tree (the emission change is
+line-neutral, a strong no-drift-elsewhere signal). Instance census in the gen
+tree: `RECOMP_CMPXCHG8` 59 / `16` 0 / `32` 105 / `64` 10, `RECOMP_XADD32` 3
+(exactly the banked 164+10+3); `RECOMP_XCHG8` 73 / `16` 0 / `32` 91 instances
+over **117 unique VAs: byte 59 + dword 58**. **Correction to the 2026-12-02
+bank:** its xchg-mem row said "byte 59 / word 58 (no dword)" - the 58 are
+**dword** (verified against the original bytes: `87 08`/`87 01`,
+`xchg dword ptr [reg], reg` at the site VAs). The mapping covers them
+(`RECOMP_XCHG32`); nothing in the patch depended on the mislabel.
+`RECOMP_UNIMPL` unchanged at 111. Selftest **60/60**; content guard **135 files
+clean**; guard selftest **7/7**. Build: `-LocalRegs -Clean` full, **501 s, exit
+0**, exe 161,000,960 B (pre-patch 161,003,008, -2 KB), SHA-256 `F034CA8A...`,
+copied to `build\run_atom.exe` per the own-exe rule.
+
+### Rung 2 - depth-1 W1 + LOCKPROBE A/B (in-session control added)
+
+W1 (untapped boot, 75 s, t=6-40 window, same probe env as step 1b):
+
+| arm | dt med | main med | rel med | gap med |
+|---|---|---|---|---|
+| Korra-0013 (`run_atom`) | 18.90 | 1.90 | 13,665 | 1,478 |
+| pre-atomics control (`run_bdisp`, SHA `A6BD8C4D`) | 18.05 | 1.90 | 13,802 | 1,422 |
+| `s2s1_a3` reference (2026-12-02) | 17.40 | 1.80 | 13,718 | 1,388 |
+
+The cross-session delta vs `s2s1_a3` (+1.50 dt) required an in-session control
+before any attribution: the control binary itself reads +0.55 over its own
+Dec-2 W1 (17.50), so the oracle drifts across sessions by ~0.6 ms. The same
+session A/B: **main identical (1.90/1.90), rel within 1 %, gap +56 ms/s (+3.9 %,
+a quarter of the TLS revert trigger), dt +0.85 ms**; the per-second
+distributions do not separate (pooled t = 1.07). Aggregating all four
+Korra-0013 boot windows (w1 + the three soak boots) vs the control: dt medians
+18.60-19.10 vs 18.05 (pooled mean delta +1.32, SE 0.98, **t = 1.34, n.s.**);
+**gap pooled mean delta +3 ms/s** - the machine-held bucket where a real
+lifted-code cost must appear (TLS moved it +214) is flat. Verdict: **depth-1
+identical within measurable noise; the dt medians' +0.6-1.1 reading over the
+in-session control is a flagged watch item for the device follow-up, not a
+revert-grade divergence** (contrast the TLS arm: +6.5 ms = 9x spread, gap +214,
+main +0.7, all concordant). Decision table row 1 therefore not triggered;
+nothing reverted.
+
+### Rung 3 - the Continue soak (n=3, not 5 - disclosed)
+
+Budget accounting first: the 6-run cap was consumed by W1 + the in-session
+control + one route-calibration run (below), leaving **3** OCR-gated soak runs,
+not the specified 5. At the historical ~1-in-4 pass rate, n=3 gives P(0 passes)
+= 42 % by chance - the run count is adequate for *new-class* detection, weak
+for rate claims; none are made.
+
+| run | route | verdict at 300 s cap | pool | tail tick med | natcalls tail | WoA census max | crashes |
+|---|---|---|---|---|---|---|---|
+| soak1 | blind 3 s taps (pre-OCR) | **route mis-walked into New Game** (`flow=0x9 mode=2 pool=34`, the documented New-Game signature); alive 300 s, tick 37 | 34 | 37 | 6.5-16.6k | 7 | 0 |
+| soak2 | OCR-gated | Continue load reached, **load-limp at cap** (alive) | 94 | 14 | 4.3-11.9k | 9 | 0 |
+| soak3 | OCR-gated | Continue load reached, load-limp at cap (alive) | 94 | 12 | 4.5-10.0k | 9 | 0 |
+| soak4 | OCR-gated | Continue load reached, load-limp at cap (alive) | 94 | 15 | 4.9-12.5k | 9 | 0 |
+
+Soak verdict: **0 crashes, 0 `[crash]` lines, every run alive at cap; all three
+Continue runs landed in the known intermittent load-collapse class** (pool 94,
+tick 12-15 = the "10 fps bursts, 0 fps seconds" burst form recorded
+2026-12-01), never the hard tick=0 park within their 217 s of loading. No new
+flake class vs the 2+1/1-of-4 baseline. The pool SIGSEGV gate (Stage 2's real
+safety gate) did not fire on the oracle, as always - it stays a device-side
+gate. **No ticket removal is proposed.**
+
+Calibration lesson (ledgered in AGENTS.md §6): the baseline route's A-taps are
+OCR-gated, and that gate is load-bearing - blind 3 s tapping walked soak1 into
+New Game (the extra taps at 54/66 s landed on transition frames the baseline
+skipped). The working OCR gate (WinRT engine, fragments `ANY BUT` /
+`Auto-Save` / `Controller` / `Bendin` / `Resume the game`) then reproduced the
+baseline route exactly (notices 47-74, select ~76-80, continue ~79-83) and the
+Continue load in 3/3 runs.
+
+### Rung 4 - saves / audio / lifecycle
+
+- **Saves: `GameData.dat` 7,856 B (rewritten 2026-12-04 by the loads),
+  `SystemData.dat` 16 B** - the shipping set intact.
+- **Audio: the Hw voice was fed in every run** (4 `SubmitSourceBuffer` per log,
+  identical to the `s2s1_a3` baseline count).
+- **Lifecycle (HOME->resume): not run - device-only, outside this Windows-only
+  step** (not-verified list).
+
+### Decision-table outcome
+
+Row 3: pass to the **device follow-up** (ARM64 codegen gate + arm A vs B,
+still ticket-held), with the two watch items above (marginal dt reading; soak
+n=3).
+
+### Budget actuals
+
+~2 h wall (target 180, hard 300). 6 Windows runs (cap 6: W1, in-session
+control, calibration, 3 soaks). 1 full build (501 s) + the selftest fixture;
+the +1 `-Clean` contingency never used. 2 commits (pcrecomp `042250b` +
+this record). 0 device runs, 0 APKs.
+
+### Not verified (explicit)
+
+- ARM64 `__atomic` **codegen** (`ldaxr`/`stlxr`): NDK clang arm64
+  compile-checked only; no device run, no disassembly of the emitted code.
+- Device arm A vs arm B under Korra-0013; arm-B audio/lifecycle qualification.
+- The cmpxchg8b **alignment** caveat on arm64 (libatomic lock): banked, not
+  measured; the 10 sites' runtime alignment is not statically provable.
+- The dynamic hot-set of atomic VAs (static census only).
+- Ticket removal, queue, pool guard shape, pool writer, reserved base,
+  `KORRA_PERCPU` - untouched, still out; `RECOMP_LOCAL_REGS` still does not
+  ship.
+- The dt marginal (+0.6-1.1 vs in-session control, n.s.): unresolvable at this
+  run count; re-measure in the device follow-up.
+- soak1's New Game route (flow=0x9 pool=34) is a stability sample only, not a
+  Continue soak sample.
