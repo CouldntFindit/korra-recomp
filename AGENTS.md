@@ -799,3 +799,12 @@ Append only; newest last. Format: date — attempt — outcome — next idea.
   `$sf.OpenReadAsync()` -> `IRandomAccessStreamWithContentType` ->
   `BitmapDecoder::CreateAsync($ras)` (the projected `CreateAsync` takes a
   stream, not a StorageFile; pwsh 7 has no WinRT projection at all).
+
+- 2026-12-04 - Trusting the banked "libatomic lock" fallback for the arm64
+  `cmpxchg8b` lowering - **wrong for NDK r28 clang**: the `__atomic` builtins
+  compile to *outline atomics* (`__aarch64_cas8_acq_rel` etc.), which take the
+  LSE `casal` path or an `ldaxr`/`stlxr` loop - and both **fault on a misaligned
+  operand** instead of locking. Read the emitted helpers with `llvm-objdump`
+  before repeating a lowering description from a doc; the wrapper's natural
+  alignment requirement (8 B for `cas8`) is the real device caveat, not its
+  cost.

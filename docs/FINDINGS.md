@@ -7261,3 +7261,126 @@ this record). 0 device runs, 0 APKs.
   run count; re-measure in the device follow-up.
 - soak1's New Game route (flow=0x9 pool=34) is a stability sample only, not a
   Continue soak sample.
+
+## 2026-12-04 (atomics device session) - ARM64 codegen gate PASS (outline `casal`/`ldaxr` ACQ_REL, no libatomic lock), arm A vs arm B identical on both controlled windows, Continue PASS 2/2, ticket still held
+
+Session scope: the device leg of Korra-0013. **2 builds** (arm B `LOCAL_REGS=ON`,
+arm A `OFF`, both from the same `042250b` source), **2 device runs** (one
+OCR-gated Continue route each), **0 Windows game runs** (guard re-run + one
+selftest-harness run only). HEAD `6ffa7d6` verified by subject before the work;
+pcrecomp `korra-base` clean at `042250b`; `stage1-poolprobe` not merged; ticket
+untouched and still held; queue, pool guard, pool writer, reserved base,
+lifecycle and audio untouched.
+
+### Host health - the session opened on the BSOD blocker
+
+Three identical bug checks `0x13A`/arg1 `0x11` (KERNEL_MODE_HEAP_CORRUPTION,
+double-free/heap-corruption class) at 11:54, 12:01 and **12:23 - the last one
+during the first arm-B compile**. The machine was running four third-party
+kernel components at once: `vgk` (Vanguard, System start), `RTCore64` (MSI
+Afterburner), `ThrottleStop` and `XtuService`. After removing Vanguard/XTU,
+closing Afterburner and ThrottleStop (the ThrottleStop *driver* needs
+admin/reboot to unload and stayed resident), **both builds ran green**. Host
+measurements at cold boot: C: free 23.39 GB (fell to 19.4 GB after the two
+builds), pagefile 15,984 MB - both below the 41.5 GB precedent, recorded as a
+watch item. No oracle run was ever started alongside a Gradle link this
+session.
+
+### Step 0 - the two builds (one per arm, same source)
+
+| arm | flags | gradle | APK bytes | APK SHA-256 (first 8) | unstripped `libkorra.so` |
+|---|---|---|---|---|---|
+| B | `korraLinkGuest=ON korraWithDxvk=ON korraLocalRegs=ON` | 10m51s, exit 0 | 406,830,702 | `D23B25F8` | 844,863,448 B |
+| A | same, `korraLocalRegs` absent (OFF) | 6m07s, exit 0 | 372,347,086 | `606DF28E` | 707,420,808 B |
+
+The documented recipe's **relative** `-PkorraDxvkSource=..\..\reference\dxvk-native`
+fails at CMake configure (a relative `CACHE PATH` resolves against the *build*
+directory, so the `ANDROID_PREPARE_SHA256` sentinel looks missing); the same
+build with an **absolute** path configures and compiles. Invocation only - no
+source or build-script change. Arm A's `.so` cache says `KORRA_LOCAL_REGS=OFF`
+and its ninja file has 0 `RECOMP_LOCAL_REGS` hits; arm B's has 97. Arm A is a
+fresh build, not the step-1b APK (372,347,086 vs 372,344,190 B - the Korra-0013
+wrappers).
+
+### The ARM64 codegen gate - PASS on ordering, mechanism corrected on alignment
+
+The `__atomic` builtins do **not** compile to inline LL/SC and do **not** call
+libatomic: NDK r28 clang uses **outline atomics**. The lifted call sites branch
+to the compiler-rt helpers (`bl __aarch64_cas8_acq_rel` from `sub_00511100`,
+the `cmpxchg8b` site; `cas4` from `sub_00511190`; `ldadd4` from
+`sub_005209A0`; `swp4` from `sub_00406A10`). Helper bodies (feature byte at
+`g_formatInfos+0x6d8`, set from HWCAP at startup):
+
+- LSE path (ARMv8.1+, the S24's Xclipse/GCC core): `casal x0,x1,[x2]`,
+  `casal w0,w1,[x2]`, `swpal w0,w0,[x1]`, `ldaddal w0,w0,[x1]`.
+- Fallback path: `ldaxr`/`stlxr` compare-exchange loop (cas4, cas8),
+  `ldaxr`+`stlxr` (swp4), `ldaxr`+`add`+`stlxr` (ldadd4).
+
+All variants are **acquire-release**, which is the TSO-compatible ordering the
+lift relies on; **the gate passes** (both `casal` and the `ldaxr`/`stlxr` pair
+are present in the shipped binary).
+
+Alignment correction to the 2026-12-03 bank: there is **no libatomic lock** on
+the `cmpxchg8b` path. The outline helper needs the operand's natural alignment
+(8 B for `cas8`, 4 B for the 32-bit forms); a misaligned operand raises an
+alignment fault instead of taking a lock. The 10 `cmpxchg8b` sites are all
+`[esi]` with the same CRT 64-bit-CAS shape, so their runtime alignment is
+argument-dependent and still not statically provable - the gap is unchanged,
+the failure mode is sharper (fault, not slow lock).
+
+### Device runs - same OCR route, props recorded and reset
+
+Both runs used `scripts/android_route_drive.ps1 -Resume -Seconds 210 -Fps 30`
+(the OCR gate fragments `ANY BUT` / `Auto-Save` / `Controller` / `Bendin` /
+`Resume the game`), one 210 s Continue route each. Props: 0/0/30 read before
+arm A, driver set **perf=1 memtrace=1 fps=30** (read back in-run), reset to
+**0/0/30** before arm B, set again, and **reset to 0/0/30 after arm B**.
+
+| | arm A (OFF) | arm B (ON) |
+|---|---|---|
+| `guest: entry` | `0x0077C3B7, dispatch 37327` | `0x0077C3B7, dispatch 37327` |
+| first `[import] d3d9:5` | `esp=0xC00FEF90 ebp=0xC00FF434 f=0x007597C0` | `esp=0xC00FEF90 ebp=0xC00FF434 f=0x007597C0` |
+| Continue tap | 85 s | 78 s |
+| tutorial HUD | 131 s | 115 s |
+| end state | alive at 209 s | alive at 209 s |
+| `[crash]` lines | 0 | 0 |
+| W1 boot t=6-40 (dt med / tick med) | 38.7 ms / 27 | 38.9 ms / 26 |
+| menu t=43-80 (dt med / tick med) | 33.7 ms / 30 | 33.9 ms / 30 |
+| Hw voice fed | 4 `SubmitSourceBuffer` | 4 `SubmitSourceBuffer` |
+| saves | `GameData.dat` 7,856 B (rewritten 13:08) / `SystemData.dat` 16 B | 7,856 B (rewritten 13:13) / 16 B |
+
+Both controlled windows are within 0.2 ms (boot) and 0.2 ms (menu) - inside the
+Windows identical-binary spread, no divergence. The Continue-load window reads
+140.6 ms (A) vs 75.2 ms (B), but it is **not** a decision window: arm A ran
+first against a cold DXVK pipeline cache that arm B then reused, and the
+screencap/OCR cadence differs by phase; the sign is also opposite to a
+LOCAL_REGS regression. `[spin] InterlockedExchange` lines (249 / 247) are direct
+runtime proof that the `xchg` wrapper executes on device. The asset-pool
+counter (Windows' `pool 73->94`) is not emitted by the Android `[mem]` line, so
+that specific reading is **not reproduced** rather than substituted.
+
+### Decision
+
+Row 3: both arms boot with matching `guest: entry` + call-site `d3d9:5`, reach
+Continue and the HUD, save set intact, no new crash class - **pass to the
+ticket-removal proposal**. The ticket was not removed here.
+
+### Budget actuals
+
+~2 h wall (target 120 min, ceiling 240). 2 Gradle builds (cap 2, one failed
+configure before the first). 2 device runs (cap 2). 0 Windows game runs, 1
+guard re-run, 1 selftest-harness run. 1 commit.
+
+### Not verified (explicit)
+
+- The `cmpxchg8b` sites' **runtime alignment** (the 10 `[esi]` operands): a
+  misaligned one faults on arm64; the two runs did not necessarily execute the
+  rare path. No D3D9 load-share attribution.
+- Arm-B **audio qualification** (the Hw voice is fed 4x/run, but the block
+  lines are verbose-gated) and **lifecycle HOME->resume**.
+- Install-from-SAF, touch input semantics, and the pool counter reading - each
+  needs a run beyond this budget.
+- Ticket removal, queue, pool guard shape, pool writer, reserved base,
+  `KORRA_PERCPU` - untouched, still out.
+- The host's 4th-crash risk with ThrottleStop's driver still loaded: not
+  retested after a full unload/reboot.
