@@ -7865,3 +7865,118 @@ re-entry (31-54 -> 1.4 ms) and parks in `blk`; the matched window is
 - 30 fps (mean 21.7 in the matched window), 60 fps, Stage 2/3, ticket
   removal, reserved base/relift, `cmpxchg8b` runtime alignment, D3D9
   load-share, SAF install, per-zone touch, Windows oracle runs, M3/M4/M5.
+
+## 2026-12-04 (q5-caller session) - implausible-block watch built and validated, 0 wild blocks in 6 runs: caller unnamed, upper bound reported, queue stays out
+
+Session scope: name the q5 caller, diagnostic only, no fix in this ticket.
+HEAD `1da3d82` verified by subject (main...origin/main 0/0), tree clean;
+pcrecomp `korra-base` @ `5429c7f` verified in place. Device attached via
+`adb devices` before every run. Props held constant per arm
+(`debug.korra.poolwild=1` + `perf=1` + `memtrace=1` + `fps=30` on all runs;
+`waitq=0` on the control, `waitq=1` on the queue arm; `poolguard=0`,
+`poolq=0`, `poolclass=0` throughout), recorded at each arm switch and reset
+to shipping defaults at the end (`poolwild/waitq/poolguard/perf/memtrace=0`,
+`fps=30`, verified). No Windows game run (the fault never fired on the
+oracle). `stage1-poolprobe` read-only for shapes, never merged.
+
+Budget: target 120 min, ceiling 240. Spend: **6 device runs of 6**
+(`w0` control + `w1`-`w5` queue arm), **1 build** (probe-only, incremental,
+no header touch), **2 commits** (watch + this record). Stop rule fired on
+budget exhaustion (6/6), not on a sighting.
+
+### Step 0 - tombstone re-read and static caller census (no run)
+
+- The q5 tombstone re-read from the hunt record: `coalesce(region=0x2241B9E0
+  [pool 4], block=0x40000000)` -> chunk `0x3FFFFFF8`, size word
+  `0x3FFFFFF8`, first write `[eax+esi+8] = 0x7FFFFFF4` faults
+  (`reason=2 status=11`, tid 4109 loader thread, pool record array
+  `0xCA1EF0` stride `0x48`). The size word's bit 1 is **clear**, so the
+  post-lock classifier's `bit1 && bad-link` gate could never fire on it -
+  the watch had to gate on size/region instead.
+- `work/catalog.json`: **754 static callers** of `sub_00828D80` - the pool
+  free is a ubiquitous helper, so the engine site cannot be named
+  statically. No host shim calls the free (`hle_call_guest` sites checked:
+  entry point, thread starts, WndProcs, XAudio2 callbacks only), so a wild
+  block arrives via a guest call site, not a direct shim call. The dynamic
+  caller set is the watch's job.
+- Arg-watch confirmation against the lifted body (`src/recomp/gen/
+  recomp_0054.c`, `sub_00828D80`): `mov eax,[ebp+8]` (pool index),
+  `mov ebx,[ebp+0xC]` (block), pool record `[0xCA1EF0]+idx*0x48`
+  (`lea edi,[eax+eax*8]`, stride 72 = `0x48`), region passed to coalesce as
+  `[edi+0x38]`. The free-entry hook (`k_EnterCriticalSection`,
+  `g_cur_func == 0x00828D80u`) reads exactly `[ebp+8]`/`[ebp+0xC]`
+  (`MEM32(g_ebp+8u)`/`MEM32(g_ebp+0xCu)`) - arg positions confirmed, so the
+  probe was extended read-only, no guest patch.
+
+### Instrument - the implausible-block watch (`5ea9487`)
+
+`src/host_android/pool_quarantine_android.c` (+ a `debug.korra.poolwild`
+comment in `host_android.h`), `debug.korra.poolwild=1`, default off. At the
+free's own `EnterCriticalSection`, after the header words are read, it
+judges the (pool index, block) pair read-only: NULL skip (the guest je's),
+4-alignment, heap range (`0x20000000..0xE0000000`), header readability,
+size sanity (`12..0x10000000`, the quarantine's own drop band),
+pool-index sanity, next-chunk arithmetic (`next=chunk+4+size`), and
+membership of the chunk in the claimed pool's physical chain
+(`first=region+0xC70`, the Q2 walk). A miss logs one `[poolwild]` line with
+the reason, block, idx, pool record, region, header words, next chunk,
+cross-pool membership (`none` = wild vs an owning pool index), the caller
+(`[ebp+4]`), the `from=` ebp-chain (image VAs only), the tid, and the eight
+`[ebp+8]` dwords. On a hit it also scans the other pools' chains. It never
+writes guest memory and never clears size bit 1. Residual gap, stated in
+the file: a wild block with a sane header (in-heap, plausible size, inside
+some region) does not fire this watch - that shape stays the quarantine
+checksum's job. The q5 shape (`bad-size`: `0x3FFFFFF8`) fires.
+
+### Validation - control arm `w0` (poll, `waitq=0`, OCR Continue + 70 s play)
+
+HUD at 103 s (`flow=0x9`), alive at 174 s, `guest: entry 0x77C3B7`:
+**12,288 frees, `wild=12288/0`** - 0 `[poolwild]` lines, `bit1` 3,739,
+`bit1_prev0` 0, `bit1_bad` 0 (the clean profile), no crash, no fatal.
+Saves: `GameData.dat` 7,856 B (fresh), `SystemData.dat` 16 B. Audio: the Hw
+voice fed (`SubmitSourceBuffer(1)`); the voice-1 finite "bad sample" lines
+are the documented engine hand-off, no new filter. The watch has no false
+positives on a clean Continue run.
+
+### Batch - queue arm `w1`-`w5` (`waitq=1`, same OCR Continue route)
+
+| run | HUD | last frees line | wild | crash |
+|---|---|---|---|---|
+| w1 | 111 s | 24,576 | 0 | none, alive 182 s |
+| w2 | 126 s | 24,576 | 0 | none, alive 197 s |
+| w3 | 110 s | 16,384 | 0 | none, alive 181 s |
+| w4 | 108 s | 20,480 | 0 | none, alive 179 s |
+| w5 | 111 s | 16,384 | 0 | none, alive 181 s |
+
+Queue total **>= 102,400 frees judged, 0 `[poolwild]` lines, 0 crashes**;
+every run `bit1_prev0=0`, `bit1_bad=0`. All six runs show the `[poolq]
+state ... wild=1` line from boot and `guest: entry 0x77C3B7`.
+
+### Decision - no caller to name; upper bound and stop
+
+- The decision table's first two rows need a watch line; there is none, so
+  there is **no classification** (neither shim-truncation nor engine-site)
+  and no follow-up to propose.
+- Power math at the observed ~1/6 per-run queue rate: 5 queue runs give
+  `1-(5/6)^5 = 60 %` power (6/6 with the control = 67 %); `P(0/5 | p=1/6)
+  = (5/6)^5 = 40 %`, so a 0/5 batch is expected two times in five even if
+  the rate held - this batch does not move the rate. 95 % upper bound by
+  the rule of three: **3/5 = 60 % per-run rate**. The 39-run 95 % shape is
+  NOT gated - stop and report, do not re-run the queue blind.
+- Queue stays out (`waitq=0` default); guard stays off; writer still
+  unnamed; no fix attempted in this ticket.
+
+### Not verified / open (explicit)
+
+- The q5 caller (no watch line in 5 queue runs / >= 102,400 frees); the
+  five payload mutations' byte offsets (needs offset-naming, the proposed
+  alternative); the writer PC/instruction.
+- The watch's `outside-region`/`next-escapes`/`member=K` branches never
+  fired (only `wild=N/0` denominators exist); a sane-header wild block is
+  outside this watch by design.
+- Saves/audio/lifecycle beyond the scoped contract (w0: 7,856/16 B,
+  Continue, Hw fed; no per-zone touch, no install re-verify, no
+  HOME->resume on this build).
+- Queue shipping, ticket removal / `KORRA_PERCPU`, relift, reserved base,
+  `cmpxchg8b` runtime alignment, D3D9 load-share, Windows oracle runs,
+  M3/M4/M5 ticks.
