@@ -474,6 +474,10 @@ static void k_EnterCriticalSection(void) {
             if (cs_t0) ka_fp_cs_waited(ka_fp_now() - cs_t0);
         }
     }
+    /* Writer-hunt classifier: with the pool lock held, immediately before the
+     * guest reads the header for coalesce. Read-only, default off. */
+    if (g_cur_func == 0x00828D80u)
+        ka_pool_classify_locked();
     RETV(1);
 }
 static void k_LeaveCriticalSection(void) {

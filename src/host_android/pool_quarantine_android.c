@@ -99,6 +99,7 @@ typedef struct {
 
 typedef struct {
     int      active;
+    int      classified;
     uint32_t idx, block, chunk, pool, region;
     uint32_t ftid, fret, fsp;
     uint32_t atid, aret, asp;
@@ -114,7 +115,8 @@ static uint32_t s_count;      /* records in the ring */
 static uint32_t s_aseq;
 
 static int s_on = -1;         /* debug.korra.poolq, default 0 */
-static int s_cls = -1;        /* debug.korra.poolclass, default 0 (commit 2) */
+static int s_cls = -1;        /* debug.korra.poolclass, default 0 */
+static uint32_t s_cls_sample; /* debug.korra.poolclass.sample, 0 = suspect only */
 
 /* Denominators. These are the point of the instrument as much as the victim
  * is: a clean run must still say how many frees it judged. */
@@ -122,6 +124,8 @@ static uint32_t s_frees, s_bit1, s_bit1_prev0, s_bit1_bad, s_live_tail;
 static uint32_t s_pool_n[PQ_POOL_MAX];
 static uint32_t s_rec, s_qreuse, s_qstale, s_qok, s_qbad, s_double, s_merged;
 static uint32_t s_logged;
+/* Classifier denominators (debug.korra.poolclass=1). */
+static uint32_t s_cls_runs, s_cls_a, s_cls_b, s_cls_b3, s_cls_b4, s_cls_other;
 
 static __thread pq_ctx t_ctx;
 
@@ -149,7 +153,11 @@ static void pq_read_props(void) {
     v[0] = 0;
     __system_property_get("debug.korra.poolclass", v);
     s_cls = (v[0] == '1') ? 1 : 0;
-    ka_log("[poolq] state q=%d class=%d ring=%u", s_on, s_cls, PQ_RING);
+    v[0] = 0;
+    __system_property_get("debug.korra.poolclass.sample", v);
+    s_cls_sample = v[0] ? (uint32_t)strtoul(v, NULL, 10) : 0;
+    ka_log("[poolq] state q=%d class=%d sample=%u ring=%u", s_on, s_cls,
+           s_cls_sample, PQ_RING);
 }
 
 static int pq_on(void) {
@@ -351,9 +359,145 @@ static void pq_ring_push(pq_rec *r) {
 static void pq_stats(void) {
     ka_log("[poolq] stats frees=%u bit1=%u bit1_prev0=%u bit1_bad=%u "
            "live_tail=%u rec=%u merged=%u reuse=%u stale=%u ver_ok=%u "
-           "ver_bad=%u double=%u ring=%u", s_frees, s_bit1, s_bit1_prev0,
-           s_bit1_bad, s_live_tail, s_rec, s_merged, s_qreuse, s_qstale,
-           s_qok, s_qbad, s_double, s_count);
+           "ver_bad=%u double=%u ring=%u class=%u(a=%u b=%u b3=%u b4=%u "
+           "other=%u)", s_frees, s_bit1, s_bit1_prev0, s_bit1_bad,
+           s_live_tail, s_rec, s_merged, s_qreuse, s_qstale,
+           s_qok, s_qbad, s_double, s_count, s_cls_runs, s_cls_a, s_cls_b,
+           s_cls_b3, s_cls_b4, s_cls_other);
+}
+
+/* ---- post-lock classifier (Q2) ----------------------------------------- */
+
+/* Is `want` on the bin list headed at region+0x74+bin*4? The list is circular
+ * with the region as its sentinel; nodes have fd at +8. Bounded and
+ * range-checked: a corrupted link is data, never a dereference. */
+static int pq_on_bin(uint32_t region, int32_t bin, uint32_t want) {
+    uint32_t headva, head, n;
+    int k = 0;
+    if (bin < 0 || bin >= 768 || !want) return 0;
+    headva = region + 0x74u + (uint32_t)bin * 4u;
+    if (!pq_readable(headva, 4u)) return 0;
+    head = MEM32(headva);
+    n = head;
+    while (n != region && k < 4096) {
+        if (n == want) return 1;
+        if ((n & 3u) || !pq_readable(n, 0x10u)) return 0;
+        n = MEM32(n + 8u);
+        if (n == head) break;
+        k++;
+    }
+    return 0;
+}
+
+/* The Q2 sequence, run under the pool lock (immediately after the free's
+ * EnterCriticalSection) and again from the crash handler on the same
+ * thread-local record. Read-only: it never clears bit 1 or writes anything.
+ *
+ * The state that needs explaining is exactly "size bit 1 set and the header
+ * link is 0 or not a chunk". B's own fields cannot separate a genuinely-free
+ * predecessor from a live one (B->bit1 is only B's cached copy of A's state),
+ * so walk the physical chain from the region's first chunk:
+ *   first = region + 0xC70 (sub_00829800) and
+ *   next  = chunk + 4 + (size & ~3).
+ * The chunk after the last one has size 0 and terminates the walk. */
+static void pq_classify(const char *why) {
+    pq_ctx *c = &t_ctx;
+    uint32_t hp, hs, region, first, cur, prev = 0, steps = 0, found = 0;
+    uint32_t bad = 0, a = 0, asz = 0, abit = 0, adj = 0, bnext = 0;
+    uint32_t bnprev = 0, bnsize = 0;
+    int32_t abin = -1;
+    int alinked = 0, suspect;
+    const char *cls = "none";
+    if (!pq_cls() || !c->active || !pq_readable(c->block - 8u, 12u)) return;
+    if (c->classified && why && why[0] == 'p') return;   /* once per postlock */
+    hp = MEM32(c->block - 8u);
+    hs = MEM32(c->block - 4u);
+    suspect = (hs & 2u) && (!hp || !pq_plausible_prev(c->block, hp));
+    if (!suspect) {
+        if (!s_cls_sample || (s_frees % s_cls_sample) != 0u) return;
+        cls = "sample";
+    }
+    c->classified = 1;
+    region = c->region;
+    if (!region && pq_readable(c->pool, 4u)) region = MEM32(c->pool + 0x38u);
+    if (!region || !pq_readable(region, PQ_REGION_CHUNK + 8u)) {
+        s_cls_other++;
+        if (s_logged < PQ_LOG_CAP) {
+            s_logged++;
+            pq_line("[poolclass] %s%s idx=%u blk=%08X pool=%08X region=%08X "
+                    "pre=%08X/%08X BAD-region tid=%u\n", why, cls,
+                    c->idx, c->block, c->pool, region, hp, hs, c->ftid);
+        }
+        return;
+    }
+    first = region + PQ_REGION_CHUNK;
+    cur = first;
+    while (steps < 200000u) {
+        uint32_t sz, span, nxt;
+        steps++;
+        if (cur == c->chunk) { found = 1; break; }
+        if (cur > c->chunk) break;                 /* skipped over B */
+        if ((cur & 3u) || !pq_readable(cur, 8u)) { bad = 1; break; }
+        sz = MEM32(cur + 4u);
+        span = sz & ~3u;
+        if (!span) break;                          /* terminator chunk */
+        nxt = cur + 4u + span;
+        if (nxt <= cur || nxt > KA_HEAP_END) { bad = 1; break; }
+        prev = cur;
+        cur = nxt;
+    }
+    if (found) {
+        if (!prev) {
+            cls = "b4-head";
+        } else {
+            a = prev;
+            asz = pq_word(a + 4u);
+            abit = asz & 1u;
+            adj = (a + 4u + (asz & ~3u) == c->chunk) ? 1u : 0u;
+            abin = pq_bin_of(asz & ~3u);
+            if (!adj) {
+                cls = "walk-bad";
+            } else if (abit == 0u) {
+                cls = "b-live";
+            } else {
+                alinked = pq_on_bin(region, abin, a);
+                cls = alinked ? "a-free" : "a-unlinked";
+            }
+        }
+    } else {
+        cls = bad ? "walk-bad"
+                  : (c->chunk < first ? "before-first" : "b3-interior");
+    }
+    bnext = c->chunk + 4u + (hs & ~3u);
+    if (pq_readable(bnext, 8u)) {
+        bnprev = MEM32(bnext);
+        bnsize = MEM32(bnext + 4u);
+    }
+    if (suspect) {
+        s_cls_runs++;
+        if (!strcmp(cls, "a-free") || !strcmp(cls, "a-unlinked")) s_cls_a++;
+        else if (!strcmp(cls, "b-live")) s_cls_b++;
+        else if (!strcmp(cls, "b3-interior")) s_cls_b3++;
+        else if (!strcmp(cls, "b4-head")) s_cls_b4++;
+        else s_cls_other++;
+    }
+    if (s_logged < PQ_LOG_CAP) {
+        s_logged++;
+        pq_line("[poolclass] %s%s suspect=%d idx=%u blk=%08X chunk=%08X "
+                "pre=%08X/%08X pool=%08X region=%08X first=%08X found=%u "
+                "steps=%u A=%08X asz=%08X abit=%u adj=%u abin=%d alink=%d "
+                "Bnext=%08X bnprev=%08X bnsize=%08X freeb=%08X "
+                "frees=%u bit1=%u tid=%u\n",
+                why ? why : "?", cls, suspect, c->idx, c->block, c->chunk,
+                hp, hs, c->pool, region, first, found, steps, a, asz, abit,
+                adj, abin, alinked, bnext, bnprev, bnsize,
+                pq_word(c->pool + 0x40u), s_frees, s_bit1, c->ftid);
+    }
+}
+
+/* Called from the free's EnterCriticalSection after the pool lock is held. */
+void ka_pool_classify_locked(void) {
+    pq_classify("postlock");
 }
 
 /* ---- the free hooks ----------------------------------------------------- */
@@ -362,7 +506,8 @@ static void pq_stats(void) {
 void ka_pool_q_free_entry(uint32_t idx, uint32_t block) {
     pq_ctx c;
     uint32_t hs, hp;
-    if (!pq_on()) return;
+    int qon = pq_on(), con = pq_cls();
+    if (!qon && !con) return;
     if (!pq_readable(block - 8u, 12u)) return;
 
     memset(&c, 0, sizeof c);
@@ -398,12 +543,11 @@ void ka_pool_q_free_entry(uint32_t idx, uint32_t block) {
         }
     }
 
-    c.have_alloc = pq_amap_take(block, &c);
-
-    /* Double-free: the same block is still on the ring and still a free
-     * chunk. If the chunk is live again (bit 0 clear), the allocation hook
-     * simply missed the reuse; that is not a double free. */
-    {
+    if (qon) {
+        c.have_alloc = pq_amap_take(block, &c);
+        /* Double-free: the same block is still on the ring and still a free
+         * chunk. If the chunk is live again (bit 0 clear), the allocation hook
+         * simply missed the reuse; that is not a double free. */
         uint32_t i;
         for (i = 0; i < PQ_RING; i++) {
             pq_rec *r = &s_ring[i];
@@ -416,10 +560,13 @@ void ka_pool_q_free_entry(uint32_t idx, uint32_t block) {
                     if (s_logged < PQ_LOG_CAP) {
                         s_logged++;
                         pq_line("[poolq] DOUBLE blk=%08X sz=%u pool=%08X "
-                                "prev=%08X size=%08X first(tid=%u ret=%08X seq=%u) "
-                                "second(tid=%u ret=%08X)\n",
+                                "prev=%08X size=%08X first(tid=%u seq=%u "
+                                "stack=%08X/%08X/%08X) second(tid=%u "
+                                "stack=%08X/%08X/%08X)\n",
                                 block, r->size, r->pool, hp, hs, r->ftid,
-                                r->fret, r->seq, c.ftid, c.fret);
+                                r->seq, pq_word(r->fsp), pq_word(r->fsp + 4u),
+                                pq_word(r->fsp + 8u), c.ftid, pq_word(c.fsp),
+                                pq_word(c.fsp + 4u), pq_word(c.fsp + 8u));
                     }
                 }
                 break;
@@ -428,7 +575,7 @@ void ka_pool_q_free_entry(uint32_t idx, uint32_t block) {
     }
 
     t_ctx = c;
-    if ((s_frees % PQ_STAT_EVERY) == 0u) pq_stats();
+    if (qon && (s_frees % PQ_STAT_EVERY) == 0u) pq_stats();
 }
 
 /* Called at the free's own LeaveCriticalSection: the free has completed and
@@ -512,13 +659,18 @@ void ka_pool_q_alloc(uint32_t block) {
  * was recorded seconds earlier. */
 void ka_pool_q_dump(const char *why) {
     uint32_t i, n;
-    if (!pq_on()) return;
+    if (!pq_on() && !pq_cls()) return;
+    /* The faulting thread still owns its free record; classify at the crash
+     * state too, even if the post-lock pass already ran. */
+    if (pq_cls() && t_ctx.active) pq_classify(why ? why : "crash");
     pq_line("[poolq] dump %s frees=%u bit1=%u bit1_prev0=%u bit1_bad=%u "
             "live_tail=%u rec=%u merged=%u reuse=%u stale=%u ver_ok=%u "
-            "ver_bad=%u double=%u ring=%u seq=%u\n",
+            "ver_bad=%u double=%u ring=%u seq=%u class=%u(a=%u b=%u b3=%u "
+            "b4=%u other=%u)\n",
             why ? why : "?", s_frees, s_bit1, s_bit1_prev0, s_bit1_bad,
             s_live_tail, s_rec, s_merged, s_qreuse, s_qstale, s_qok, s_qbad,
-            s_double, s_count, s_seq);
+            s_double, s_count, s_seq, s_cls_runs, s_cls_a, s_cls_b, s_cls_b3,
+            s_cls_b4, s_cls_other);
     {
         char line[400];
         int len = snprintf(line, sizeof line, "[poolq] per-pool frees:");
