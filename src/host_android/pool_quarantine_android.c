@@ -26,6 +26,15 @@
  *     excluded from the victim hash because the allocator itself owns them on
  *     a free chunk: fd/bk at [block]/[block+4] (a bin insert with this chunk as
  *     head rewrites bk). The critical word [block+size-4] is included.
+ *   - post-free payload write, offset-named (instrument (a),
+ *     offset-naming session): at LeaveCS every record also takes per-16 B
+ *     segment checksums over [block+8, block+8+cov) (cov <= 2048) plus a full
+ *     word shadow for payloads with size-8 <= 256. Any eviction/crash mismatch
+ *     then emits a [poolq] OFFSET line with pool/index/byte-offset/old/new
+ *     (exact words for shadowed payloads; segment hashes + live words above
+ *     256 B), ftid, the free-time ebp-chain attempt and atid. atid == 0 is a
+ *     map miss (pre-enable alloc, table pressure, non-hooked alloc path),
+ *     not a separate allocator.
  *
  * What it deliberately does NOT do: it never prevents the guest allocator from
  * reusing a block (that would need a hook the host does not have - the free is
@@ -88,6 +97,16 @@
 #define PQ_CSUM_CAP    (1u << 20)  /* hash at most 1 MiB + the last 4 KiB */
 #define PQ_CSUM_TAIL   4096u
 #define PQ_POOL_MAX    64u
+/* Offset-naming (instrument (a)): per-16 B segment checksums plus a full word
+ * shadow for small payloads. Segments cover [block+8, block+8+cov) with
+ * cov = min(size-8, PQ_SEG_COV); larger payloads set trunc (the tail words
+ * and the whole-payload sum still cover the far end). The shadow holds the
+ * actual words for payloads with size-8 <= PQ_SHW*4, so a mismatch yields an
+ * exact per-word offset plus old/new values; bigger payloads yield a 16 B
+ * segment offset plus old/new segment hashes and the live words. */
+#define PQ_SEG         128u            /* 128 x 16 B = 2048 B coverage */
+#define PQ_SEG_COV     2048u
+#define PQ_SHW         64u             /* 64 words = 256 B full shadow */
 
 enum { PQ_REC_FREE = 1, PQ_REC_REUSED = 2, PQ_REC_STALE = 3, PQ_REC_VICTIM = 4 };
 
@@ -107,6 +126,13 @@ typedef struct {
     uint32_t atid, aret, asp;
     uint64_t sum;        /* FNV-1a over [block, block+size) */
     uint32_t tail[4];    /* last four payload words, for the victim line */
+    uint32_t segsum[PQ_SEG]; /* per-16 B FNV-1a-32 over [block+8, block+8+cov) */
+    uint32_t shadow[PQ_SHW]; /* word copies for size-8 <= PQ_SHW*4, else unused */
+    uint16_t nseg;       /* segments stored */
+    uint8_t  trunc;      /* 1 when size-8 exceeds PQ_SEG_COV */
+    uint8_t  nshad;      /* shadow words stored (0 when the payload is big) */
+    uint32_t ffrom[4];   /* free-time ebp-chain attempt (often empty: dummy ret) */
+    uint8_t  nffrom;
 } pq_rec;
 
 typedef struct {
@@ -123,6 +149,8 @@ typedef struct {
     uint32_t atid, aret, asp;
     int      have_alloc;
     uint32_t h_prev, h_size;
+    uint32_t ffrom[4];   /* ebp-chain at free entry (dummy returns => empty) */
+    int      nffrom;
 } pq_ctx;
 
 static pq_rec  s_ring[PQ_RING];
@@ -147,6 +175,9 @@ static uint32_t s_logged;
 static uint32_t s_cls_runs, s_cls_a, s_cls_b, s_cls_b3, s_cls_b4, s_cls_other;
 /* Implausible-block watch denominators (debug.korra.poolwild=1). */
 static uint32_t s_wild_checks, s_wild_hits;
+/* Offset-naming denominators (instrument (a), under debug.korra.poolq=1). */
+static uint32_t s_segrec, s_segshad, s_segtrunc, s_segloc, s_segword,
+                s_segbeyond, s_segclean;
 
 static __thread pq_ctx t_ctx;
 
@@ -261,6 +292,19 @@ static uint64_t pq_sum(uint32_t block, uint32_t size) {
     return h;
 }
 
+/* FNV-1a-32 over the four words of one 16 B segment at [block+8+seg*16].
+ * Same skip as pq_sum (fd/bk excluded: segments start at payload offset 8).
+ * Caller guarantees readability of the segment. */
+static uint32_t pq_seg_hash(uint32_t block, uint32_t seg) {
+    uint32_t h = 2166136261u, w;
+    uint32_t base = block + 8u + seg * 16u;
+    w = MEM32(base);        h ^= w; h *= 16777619u;
+    w = MEM32(base + 4u);   h ^= w; h *= 16777619u;
+    w = MEM32(base + 8u);   h ^= w; h *= 16777619u;
+    w = MEM32(base + 12u);  h ^= w; h *= 16777619u;
+    return h;
+}
+
 /* ---- allocation-site map ------------------------------------------------ */
 
 /* Open addressing with tombstones. The allocator's LeaveCriticalSection has
@@ -307,6 +351,114 @@ static int pq_amap_take(uint32_t block, pq_ctx *c) {
 }
 
 /* ---- the ring ----------------------------------------------------------- */
+
+/* Offset-naming pass (instrument (a)): the whole-payload sum already told us
+ * the chunk changed after free(A). Localize it. For shadowed payloads this is
+ * an exact per-word offset with old/new words; for bigger ones it is the
+ * first differing 16 B segment with old/new segment hashes and the live
+ * words. Emits one [poolq] OFFSET line sharing the VICTIM log budget.
+ * Read-only: recomputes hashes and re-reads the live payload, never writes. */
+static void pq_locate(pq_rec *r, const char *why) {
+    uint32_t i, ndiff = 0, first = 0;
+    char fb[96];
+    int fl = 0, k;
+    for (k = 0; k < r->nffrom && fl < (int)sizeof fb - 9; k++)
+        fl += snprintf(fb + (size_t)fl, sizeof fb - (size_t)fl, "%s%08X",
+                       k ? "," : "", r->ffrom[k]);
+    fb[fl] = 0;
+    if (!r->nseg) {
+        if (s_logged < PQ_LOG_CAP) {
+            s_logged++;
+            pq_line("[poolq] OFFSET %s seq=%u blk=%08X sz=%u idx=%u kind=noseg "
+                    "ftid=%u fret=%08X from=%s atid=%u\n",
+                    why ? why : "?", r->seq, r->block, r->size, r->idx,
+                    r->ftid, r->fret, r->nffrom ? fb : "-", r->atid);
+        }
+        return;
+    }
+    if (r->nshad) {
+        /* Exact word diff over the shadow. */
+        uint32_t nw = (r->size - 8u) / 4u, w, nwdiff = 0, wfirst = 0;
+        uint32_t wold = 0, wnew = 0;
+        if (nw > PQ_SHW) nw = PQ_SHW;
+        for (w = 0; w < nw; w++) {
+            uint32_t live = pq_word(r->block + 8u + w * 4u);
+            if (live != r->shadow[w]) {
+                if (!nwdiff) { wfirst = w; wold = r->shadow[w]; wnew = live; }
+                nwdiff++;
+            }
+        }
+        if (nwdiff) {
+            s_segloc++;
+            s_segword++;
+            if (s_logged < PQ_LOG_CAP) {
+                s_logged++;
+                pq_line("[poolq] OFFSET %s seq=%u blk=%08X sz=%u idx=%u "
+                        "kind=word off=%u old=%08X new=%08X n=%u ftid=%u "
+                        "fret=%08X from=%s atid=%u\n",
+                        why ? why : "?", r->seq, r->block, r->size, r->idx,
+                        8u + wfirst * 4u, wold, wnew, nwdiff, r->ftid,
+                        r->fret, r->nffrom ? fb : "-", r->atid);
+            }
+        } else {
+            /* Whole sum differs but every shadowed word matches: the change
+             * is outside the shadow window (trunc) or in fd/bk (excluded by
+             * design: a bin insert with this chunk as head rewrites bk). */
+            if (r->trunc) s_segbeyond++;
+            else s_segclean++;
+            if (s_logged < PQ_LOG_CAP) {
+                s_logged++;
+                pq_line("[poolq] OFFSET %s seq=%u blk=%08X sz=%u idx=%u "
+                        "kind=%s ftid=%u fret=%08X from=%s atid=%u\n",
+                        why ? why : "?", r->seq, r->block, r->size, r->idx,
+                        r->trunc ? "beyond-shadow" : "shadow-clean",
+                        r->ftid, r->fret, r->nffrom ? fb : "-", r->atid);
+            }
+        }
+        return;
+    }
+    /* Segment diff for payloads too big to shadow. */
+    for (i = 0; i < r->nseg; i++) {
+        if (pq_seg_hash(r->block, i) != r->segsum[i]) {
+            if (!ndiff) first = i;
+            ndiff++;
+        }
+    }
+    if (ndiff) {
+        uint32_t base = r->block + 8u + first * 16u;
+        s_segloc++;
+        if (s_logged < PQ_LOG_CAP) {
+            s_logged++;
+            pq_line("[poolq] OFFSET %s seq=%u blk=%08X sz=%u idx=%u kind=seg "
+                    "off=%u old=%08X new=%08X n=%u live=%08X,%08X,%08X,%08X "
+                    "ftid=%u fret=%08X from=%s atid=%u\n",
+                    why ? why : "?", r->seq, r->block, r->size, r->idx,
+                    8u + first * 16u, r->segsum[first],
+                    pq_seg_hash(r->block, first), ndiff,
+                    pq_word(base), pq_word(base + 4u),
+                    pq_word(base + 8u), pq_word(base + 12u),
+                    r->ftid, r->fret, r->nffrom ? fb : "-", r->atid);
+        }
+    } else if (r->trunc) {
+        s_segbeyond++;
+        if (s_logged < PQ_LOG_CAP) {
+            s_logged++;
+            pq_line("[poolq] OFFSET %s seq=%u blk=%08X sz=%u idx=%u "
+                    "kind=beyond-window ftid=%u fret=%08X from=%s atid=%u\n",
+                    why ? why : "?", r->seq, r->block, r->size, r->idx,
+                    r->ftid, r->fret, r->nffrom ? fb : "-", r->atid);
+        }
+    } else {
+        s_segclean++;
+        if (s_logged < PQ_LOG_CAP) {
+            s_logged++;
+            pq_line("[poolq] OFFSET %s seq=%u blk=%08X sz=%u idx=%u "
+                    "kind=seg-clean ftid=%u fret=%08X from=%s atid=%u\n",
+                    why ? why : "?", r->seq, r->block, r->size, r->idx,
+                    r->ftid, r->fret, r->nffrom ? fb : "-", r->atid);
+        }
+    }
+}
 
 /* Is the record's chunk still a standalone free chunk of the same size at the
  * same place in the physical chain?
@@ -368,6 +520,9 @@ static int pq_verify_rec(pq_rec *r, const char *why) {
                 pq_word(r->fsp + 8u), r->atid, pq_word(r->asp),
                 pq_word(r->asp + 4u), pq_word(r->asp + 8u), r->seq);
     }
+    /* Offset-naming pass: same record, still judged above, so the offsets
+     * below belong to the same still-free/same-size chunk. */
+    pq_locate(r, why);
     return -1;
 }
 
@@ -389,10 +544,13 @@ static void pq_stats(void) {
     ka_log("[poolq] stats frees=%u bit1=%u bit1_prev0=%u bit1_bad=%u "
            "live_tail=%u rec=%u merged=%u reuse=%u stale=%u ver_ok=%u "
            "ver_bad=%u double=%u ring=%u class=%u(a=%u b=%u b3=%u b4=%u "
-           "other=%u) wild=%u/%u", s_frees, s_bit1, s_bit1_prev0, s_bit1_bad,
+           "other=%u) wild=%u/%u seg=%u(shad=%u trunc=%u loc=%u word=%u "
+           "beyond=%u clean=%u)", s_frees, s_bit1, s_bit1_prev0, s_bit1_bad,
            s_live_tail, s_rec, s_merged, s_qreuse, s_qstale,
            s_qok, s_qbad, s_double, s_count, s_cls_runs, s_cls_a, s_cls_b,
-           s_cls_b3, s_cls_b4, s_cls_other, s_wild_checks, s_wild_hits);
+           s_cls_b3, s_cls_b4, s_cls_other, s_wild_checks, s_wild_hits,
+           s_segrec, s_segshad, s_segtrunc, s_segloc, s_segword,
+           s_segbeyond, s_segclean);
 }
 
 /* ---- post-lock classifier (Q2) ----------------------------------------- */
@@ -687,6 +845,10 @@ void ka_pool_q_free_entry(uint32_t idx, uint32_t block) {
     c.ftid = ka_guest_tid();
     c.fret = pq_word(g_ebp + 4u);
     c.fsp = g_esp;
+    /* Free-time ebp-chain attempt for the OFFSET line. Lifted calls push the
+     * DEAD0000 dummy return, so this is usually empty - recorded anyway so
+     * the first non-empty chain is evidence, not a new probe. */
+    c.nffrom = pq_from_chain(g_ebp, c.ffrom, 4);
 
     s_frees++;
     if (idx < PQ_POOL_MAX) s_pool_n[idx]++;
@@ -787,6 +949,30 @@ void ka_pool_q_free_done(void) {
     r.tail[1] = pq_word(c.block + size - 8u);
     r.tail[2] = pq_word(c.block + size - 12u);
     r.tail[3] = pq_word(c.block + size - 16u);
+    /* Offset-naming window: per-16 B segment checksums from payload offset 8,
+     * plus a full word shadow for small payloads. Same readability guard as
+     * the whole sum above, so every segment below is safe to hash. */
+    {
+        uint32_t cov = size - 8u, i, nw;
+        if (cov > PQ_SEG_COV) { cov = PQ_SEG_COV; r.trunc = 1; }
+        r.nseg = (uint16_t)((cov + 15u) / 16u);
+        if (r.nseg > PQ_SEG) r.nseg = PQ_SEG;
+        for (i = 0; i < r.nseg; i++) r.segsum[i] = pq_seg_hash(c.block, i);
+        s_segrec++;
+        if (r.trunc) s_segtrunc++;
+        nw = (size - 8u) / 4u;
+        if (nw > 0u && nw <= PQ_SHW) {
+            for (i = 0; i < nw; i++)
+                r.shadow[i] = MEM32(c.block + 8u + i * 4u);
+            r.nshad = (uint8_t)nw;
+            s_segshad++;
+        }
+    }
+    r.nffrom = (uint8_t)(c.nffrom > 4 ? 4 : c.nffrom);
+    {
+        uint32_t fi;
+        for (fi = 0; fi < r.nffrom; fi++) r.ffrom[fi] = c.ffrom[fi];
+    }
     /* A backward coalesce absorbs this chunk into its predecessor: the block
      * is no longer the head of a free chunk, so a later checksum over it would
      * compare allocator-owned data. The predecessor's own record covers the
@@ -833,11 +1019,14 @@ void ka_pool_q_dump(const char *why) {
     pq_line("[poolq] dump %s frees=%u bit1=%u bit1_prev0=%u bit1_bad=%u "
             "live_tail=%u rec=%u merged=%u reuse=%u stale=%u ver_ok=%u "
             "ver_bad=%u double=%u ring=%u seq=%u class=%u(a=%u b=%u b3=%u "
-            "b4=%u other=%u) wild=%u/%u\n",
+            "b4=%u other=%u) wild=%u/%u seg=%u(shad=%u trunc=%u loc=%u "
+            "word=%u beyond=%u clean=%u)\n",
             why ? why : "?", s_frees, s_bit1, s_bit1_prev0, s_bit1_bad,
             s_live_tail, s_rec, s_merged, s_qreuse, s_qstale, s_qok, s_qbad,
             s_double, s_count, s_seq, s_cls_runs, s_cls_a, s_cls_b, s_cls_b3,
-            s_cls_b4, s_cls_other, s_wild_checks, s_wild_hits);
+            s_cls_b4, s_cls_other, s_wild_checks, s_wild_hits,
+            s_segrec, s_segshad, s_segtrunc, s_segloc, s_segword,
+            s_segbeyond, s_segclean);
     {
         char line[400];
         int len = snprintf(line, sizeof line, "[poolq] per-pool frees:");
