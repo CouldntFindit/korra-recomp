@@ -1,0 +1,556 @@
+/* pool_quarantine_android.c - writer-hunt instruments at the engine pool free.
+ *
+ *   adb shell setprop debug.korra.poolq 1        bounded quarantine ring
+ *   adb shell setprop debug.korra.poolclass 1    post-lock classifier (next commit)
+ *
+ * The fault this hunts is the engine pool free (sub_00828D80 ->
+ * coalesce sub_00829880 -> unlink sub_00829560) reading [NULL+4] because the
+ * freed block's header says "previous chunk is free" (size bit 1) while the
+ * link at [chunk] is 0. 303,104 device frees and 12,500 Windows frees had the
+ * header correct at the free entry, so the writer of the zero has never been
+ * observed. This file is the first writer-naming instrument from the advisory
+ * bank (AI_STUDIO Q4 rank 2, "no-reuse quarantine"): it records every free
+ * with a full-payload checksum - including [block + size - 4], the word that
+ * becomes the next chunk's prev link - and re-checks it when the record is
+ * evicted or when the process crashes.
+ *
+ * What it can name:
+ *   - double free: the block is still on the quarantine ring and still free
+ *     when it is freed again (both free call sites + tids are printed);
+ *   - post-free 0-write (a1/a2): the payload checksum changes while the chunk
+ *     is still the head of a free chunk of the same size, so the write happened
+ *     after free(A) and before reuse. The mutation offset is reported when it
+ *     is the critical tail word (the common shape); other offsets are reported
+ *     as a payload checksum mismatch with the intact tail dump. Two fields are
+ *     excluded from the victim hash because the allocator itself owns them on
+ *     a free chunk: fd/bk at [block]/[block+4] (a bin insert with this chunk as
+ *     head rewrites bk). The critical word [block+size-4] is included.
+ *
+ * What it deliberately does NOT do: it never prevents the guest allocator from
+ * reusing a block (that would need a hook the host does not have - the free is
+ * lifted guest code, not an import), and it never writes guest memory. A
+ * record whose chunk is live again, whose size changed by a legitimate
+ * coalesce/split, or whose next chunk no longer points back at it (absorbed by
+ * a backward coalesce) is dropped as REUSED/STALE so a legal allocator write
+ * can never be reported as a victim. The ring is a bounded FIFO: the oldest
+ * record is verified on eviction, and the whole live ring is verified again
+ * from the crash handler, so the fault state itself is always checked before
+ * the tombstone is written.
+ *
+ * Geometry (re-derived on the Windows oracle 2026-11-27, re-checked against
+ * the disassembly in this session): chunk = block - 8; [chunk] previous
+ * physical chunk, [chunk+4] size (bit0 this-free, bit1 prev-free), fd/bk at
+ * [block]/[block+4]; next = chunk + 4 + (size & ~3). The TLSF control block is
+ * region = [pool+0x38]; its bins are at region + 0x74 + (fl*32+sl)*4 and the
+ * first chunk header is at region + 0xC70 (sub_00829800: lea esi,[edi+0xC70]).
+ * The pool record array is 0xCA1EF0, stride 0x48.
+ *
+ * Off by default: one cached-flag return on the free path when unset.
+ */
+#define _GNU_SOURCE
+#include <stdarg.h>
+#include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/system_properties.h>
+#include <unistd.h>
+
+#include "host_android.h"
+
+#define PQ_FREE_FUNC   0x00828D80u
+#define PQ_ALLOC_FUNC  0x00829000u
+#define PQ_POOL_ARR    0xCA1EF0u
+#define PQ_POOL_STRIDE 0x48u
+#define PQ_REGION_CHUNK 0xC70u     /* first chunk header inside the region */
+#define PQ_RING        4096u       /* records kept; ~16 s at the observed rate */
+#define PQ_AMAP        16384u      /* alloc-site map, open addressed */
+#define PQ_AMAP_TOMB   1u          /* blocks are 8-aligned; 1 is a tombstone */
+#define PQ_LOG_CAP     200u
+#define PQ_STAT_EVERY  4096u
+#define PQ_CSUM_CAP    (1u << 20)  /* hash at most 1 MiB + the last 4 KiB */
+#define PQ_CSUM_TAIL   4096u
+#define PQ_POOL_MAX    64u
+
+enum { PQ_REC_FREE = 1, PQ_REC_REUSED = 2, PQ_REC_STALE = 3, PQ_REC_VICTIM = 4 };
+
+typedef struct {
+    uint32_t seq;        /* 0 = empty slot */
+    uint32_t state;      /* PQ_REC_* */
+    uint32_t idx;        /* pool index (sub_00828D80 arg0) */
+    uint32_t pool;       /* 0xCA1EF0 + idx*0x48 */
+    uint32_t block;      /* sub_00828D80 arg1 */
+    uint32_t chunk;      /* block - 8 */
+    uint32_t size;       /* header size & ~3 at the free's end */
+    uint32_t hsize;      /* full header size word after the free */
+    uint32_t next;       /* chunk + 4 + size */
+    uint32_t nprev;      /* [next] after the free (== chunk) */
+    uint32_t nsize;      /* [next+4] after the free */
+    uint32_t ftid, fret, fsp;
+    uint32_t atid, aret, asp;
+    uint64_t sum;        /* FNV-1a over [block, block+size) */
+    uint32_t tail[4];    /* last four payload words, for the victim line */
+} pq_rec;
+
+typedef struct {
+    uint32_t block;      /* 0 empty, PQ_AMAP_TOMB deleted */
+    uint32_t seq;
+    uint32_t tid, ret, sp;
+} pq_amap;
+
+typedef struct {
+    int      active;
+    uint32_t idx, block, chunk, pool, region;
+    uint32_t ftid, fret, fsp;
+    uint32_t atid, aret, asp;
+    int      have_alloc;
+    uint32_t h_prev, h_size;
+} pq_ctx;
+
+static pq_rec  s_ring[PQ_RING];
+static pq_amap s_amap[PQ_AMAP];
+static uint32_t s_seq;        /* last allocated sequence */
+static uint32_t s_head_seq;   /* oldest sequence still in the ring */
+static uint32_t s_count;      /* records in the ring */
+static uint32_t s_aseq;
+
+static int s_on = -1;         /* debug.korra.poolq, default 0 */
+static int s_cls = -1;        /* debug.korra.poolclass, default 0 (commit 2) */
+
+/* Denominators. These are the point of the instrument as much as the victim
+ * is: a clean run must still say how many frees it judged. */
+static uint32_t s_frees, s_bit1, s_bit1_prev0, s_bit1_bad, s_live_tail;
+static uint32_t s_pool_n[PQ_POOL_MAX];
+static uint32_t s_rec, s_qreuse, s_qstale, s_qok, s_qbad, s_double, s_merged;
+static uint32_t s_logged;
+
+static __thread pq_ctx t_ctx;
+
+/* ---- logging ------------------------------------------------------------ */
+
+/* One line, one write: the crash handler and the free path must not depend on
+ * stdio buffers, and a victim line must be on disk before the guest dies. */
+static void pq_line(const char *fmt, ...) {
+    char buf[640];
+    va_list ap;
+    int n;
+    va_start(ap, fmt);
+    n = vsnprintf(buf, sizeof buf, fmt, ap);
+    va_end(ap);
+    if (n > 0) {
+        ssize_t w = write(2, buf, (size_t)n);
+        (void)w;
+    }
+}
+
+static void pq_read_props(void) {
+    char v[PROP_VALUE_MAX] = {0};
+    __system_property_get("debug.korra.poolq", v);
+    s_on = (v[0] == '1') ? 1 : 0;
+    v[0] = 0;
+    __system_property_get("debug.korra.poolclass", v);
+    s_cls = (v[0] == '1') ? 1 : 0;
+    ka_log("[poolq] state q=%d class=%d ring=%u", s_on, s_cls, PQ_RING);
+}
+
+static int pq_on(void) {
+    if (s_on < 0) pq_read_props();
+    return s_on;
+}
+
+static int pq_cls(void) {
+    if (s_cls < 0) pq_read_props();
+    return s_cls;
+}
+
+/* ---- safe reads and geometry ------------------------------------------- */
+
+static int pq_readable(uint32_t va, uint32_t n) {
+    uint32_t end = va + n;
+    if (!va || end < va) return 0;
+    if (va >= KA_IMAGE_BASE && end <= KA_IMAGE_BASE + ka_pe_span()) return 1;
+    if (va >= KA_HEAP_BASE && end <= KA_HEAP_END) return 1;
+    if (va >= 0xC0000000u && end <= 0xD0000000u) return 1;   /* guest stacks */
+    return 0;
+}
+
+static uint32_t pq_word(uint32_t va) {
+    return pq_readable(va, 4) ? MEM32(va) : 0;
+}
+
+/* The free's header link is a chunk address: aligned, in the heap, below the
+ * chunk it is linked from. Never dereferenced by this test. */
+static int pq_plausible_prev(uint32_t block, uint32_t p) {
+    return p && (p & 3u) == 0u && p >= KA_HEAP_BASE && p < KA_HEAP_END &&
+           p + 8u <= block;
+}
+
+/* The unlink's bin derivation (sub_00829560 / sub_008293E0): sizes < 0x80 use
+ * size>>2; larger use (msb-6)*32 + ((size >> (msb-5)) ^ 0x20). */
+static int32_t pq_bin_of(uint32_t size) {
+    uint32_t msb = 0;
+    if (!size) return -1;
+    if (size < 0x80u) return (int32_t)(size >> 2);
+    while (msb < 31u && (size >> (msb + 1u))) msb++;
+    return (int32_t)(((msb - 6u) * 32u) + ((size >> (msb - 5u)) ^ 0x20u));
+}
+
+/* FNV-1a over the payload that is NOT allocator-owned while the chunk is
+ * free, always including the 4 bytes at [block+size-4] - the next chunk's
+ * prev link, the word the fault's zero-write is believed to hit.
+ *
+ * The first two payload words are fd/bk on a free chunk, and a bin insert
+ * with this chunk as the current head legitimately updates bk: hashing them
+ * would report the allocator's own link maintenance as a writer. They are
+ * kept as data in the record (link fields) but not judged. Large blocks hash
+ * the head and the tail; the tail always carries the critical word. */
+static uint64_t pq_sum(uint32_t block, uint32_t size) {
+    uint64_t h = 1469598103934665603ull;
+    uint32_t i, n = size;
+    h ^= (uint64_t)size;
+    h *= 1099511628211ull;
+    for (i = 8u; i + 4u <= n && i < PQ_CSUM_CAP; i += 4u) {
+        h ^= (uint64_t)MEM32(block + i);
+        h *= 1099511628211ull;
+    }
+    if (n > PQ_CSUM_CAP) {
+        uint32_t lo = n > PQ_CSUM_TAIL ? n - PQ_CSUM_TAIL : 0;
+        lo &= ~3u;
+        if (lo < 8u) lo = 8u;
+        for (i = lo; i + 4u <= n; i += 4u) {
+            h ^= (uint64_t)MEM32(block + i);
+            h *= 1099511628211ull;
+        }
+    }
+    return h;
+}
+
+/* ---- allocation-site map ------------------------------------------------ */
+
+/* Open addressing with tombstones. The allocator's LeaveCriticalSection has
+ * the returned block in EDI; the map keeps the allocation call site for the
+ * free record (one of the two stacks a victim must name). A miss is not an
+ * error: the allocation hook does not see every block on the device (the
+ * 2026-11-27 watch covered 94.5 %). */
+static pq_amap *pq_amap_find(uint32_t block, int insert) {
+    uint32_t h = (block >> 4) & (PQ_AMAP - 1u);
+    pq_amap *tomb = NULL;
+    uint32_t i;
+    for (i = 0; i < 256u; i++) {
+        pq_amap *e = &s_amap[(h + i) & (PQ_AMAP - 1u)];
+        if (e->block == block) return e;
+        if (e->block == PQ_AMAP_TOMB) { if (!tomb) tomb = e; continue; }
+        if (!e->block) {
+            if (!insert) return NULL;
+            return tomb ? tomb : e;
+        }
+    }
+    return (insert && tomb) ? tomb : NULL;
+}
+
+static void pq_amap_put(uint32_t block) {
+    pq_amap *e = pq_amap_find(block, 1);
+    if (!e) return;
+    e->block = block;
+    e->seq = ++s_aseq;
+    e->tid = ka_guest_tid();
+    e->ret = pq_word(g_ebp + 4u);
+    e->sp = g_esp;
+}
+
+static int pq_amap_take(uint32_t block, pq_ctx *c) {
+    pq_amap *e = pq_amap_find(block, 0);
+    if (!e) return 0;
+    c->have_alloc = 1;
+    c->atid = e->tid;
+    c->aret = e->ret;
+    c->asp = e->sp;
+    memset(e, 0, sizeof *e);
+    e->block = PQ_AMAP_TOMB;
+    return 1;
+}
+
+/* ---- the ring ----------------------------------------------------------- */
+
+/* Is the record's chunk still a standalone free chunk of the same size at the
+ * same place in the physical chain?
+ *
+ * This is the guard that separated 200 false "victims" from a writer on the
+ * first validation run: the checksum deliberately includes [block+size-4],
+ * the next chunk's prev link, and a legitimate coalesce of the *previous*
+ * chunk rewrites exactly that word and unlinks the chunk's fd/bk. The record
+ * was created only when the free of this block left it the head of the
+ * resulting free chunk ([next] == chunk), so:
+ *   - a later backward coalesce makes [next] point at the new predecessor;
+ *   - a later forward coalesce changes this chunk's size;
+ *   - an allocation clears this chunk's bit 0 (or, for the next chunk, its
+ *     own prev-free bit, at [next+4]).
+ * Only a chunk that is still free, still the same size, still the head of its
+ * merged chunk, and still believed free by its neighbour can be a victim of a
+ * post-free write. Returns 1 verified, 0 not verifiable (dropped), -1 victim. */
+static int pq_verify_rec(pq_rec *r, const char *why) {
+    uint32_t hs;
+    if (r->state != PQ_REC_FREE) return 0;
+    hs = pq_word(r->chunk + 4u);
+    if (!(hs & 1u)) {
+        r->state = PQ_REC_REUSED;      /* live again: legitimate reuse */
+        s_qreuse++;
+        return 0;
+    }
+    if ((hs & ~3u) != r->size) {
+        r->state = PQ_REC_STALE;       /* split or coalesced */
+        s_qstale++;
+        return 0;
+    }
+    if (pq_word(r->next) != r->chunk || !(pq_word(r->next + 4u) & 2u)) {
+        r->state = PQ_REC_STALE;       /* absorbed by a neighbour coalesce */
+        s_qstale++;
+        return 0;
+    }
+    if (!pq_readable(r->block, r->size)) {
+        r->state = PQ_REC_STALE;
+        s_qstale++;
+        return 0;
+    }
+    if (pq_sum(r->block, r->size) == r->sum) {
+        s_qok++;
+        return 1;
+    }
+    s_qbad++;
+    r->state = PQ_REC_VICTIM;
+    if (s_logged < PQ_LOG_CAP) {
+        uint32_t tail0 = pq_word(r->block + r->size - 4u);
+        s_logged++;
+        pq_line("[poolq] VICTIM %s blk=%08X chunk=%08X sz=%u pool=%08X "
+                "next=%08X nprev=%08X nsize=%08X hdr=%08X tail0=%08X was=%08X "
+                "mutation=%s ftid=%u fstack=%08X/%08X/%08X "
+                "atid=%u astack=%08X/%08X/%08X seq=%u\n",
+                why ? why : "?", r->block, r->chunk, r->size, r->pool,
+                r->next, r->nprev, r->nsize, r->hsize, tail0, r->tail[0],
+                (tail0 != r->tail[0]) ? "tail-4" : "payload",
+                r->ftid, pq_word(r->fsp), pq_word(r->fsp + 4u),
+                pq_word(r->fsp + 8u), r->atid, pq_word(r->asp),
+                pq_word(r->asp + 4u), pq_word(r->asp + 8u), r->seq);
+    }
+    return -1;
+}
+
+static void pq_ring_push(pq_rec *r) {
+    if (s_count >= PQ_RING) {
+        pq_rec *old = &s_ring[s_head_seq % PQ_RING];
+        /* Verify the record being evicted: a record still free with an
+         * unchanged size and chain position can only differ because someone
+         * wrote it after free(A). */
+        (void)pq_verify_rec(old, "evict");
+        s_head_seq++;
+        s_count--;
+    }
+    s_ring[r->seq % PQ_RING] = *r;
+    s_count++;
+}
+
+static void pq_stats(void) {
+    ka_log("[poolq] stats frees=%u bit1=%u bit1_prev0=%u bit1_bad=%u "
+           "live_tail=%u rec=%u merged=%u reuse=%u stale=%u ver_ok=%u "
+           "ver_bad=%u double=%u ring=%u", s_frees, s_bit1, s_bit1_prev0,
+           s_bit1_bad, s_live_tail, s_rec, s_merged, s_qreuse, s_qstale,
+           s_qok, s_qbad, s_double, s_count);
+}
+
+/* ---- the free hooks ----------------------------------------------------- */
+
+/* Called at the free's own EnterCriticalSection, before the pool lock. */
+void ka_pool_q_free_entry(uint32_t idx, uint32_t block) {
+    pq_ctx c;
+    uint32_t hs, hp;
+    if (!pq_on()) return;
+    if (!pq_readable(block - 8u, 12u)) return;
+
+    memset(&c, 0, sizeof c);
+    c.active = 1;
+    hp = MEM32(block - 8u);
+    hs = MEM32(block - 4u);
+    c.idx = idx;
+    c.block = block;
+    c.chunk = block - 8u;
+    c.h_prev = hp;
+    c.h_size = hs;
+    c.ftid = ka_guest_tid();
+    c.fret = pq_word(g_ebp + 4u);
+    c.fsp = g_esp;
+
+    s_frees++;
+    if (idx < PQ_POOL_MAX) s_pool_n[idx]++;
+    if (hs & 2u) {
+        s_bit1++;
+        if (!hp) s_bit1_prev0++;
+        if (!pq_plausible_prev(block, hp)) s_bit1_bad++;
+    } else if (!hp) {
+        /* Normal and frequent on Windows (845/8393): a live predecessor whose
+         * last payload word happens to be 0. Kept as the live-tail baseline. */
+        s_live_tail++;
+    }
+
+    if (pq_readable(PQ_POOL_ARR, 4u)) {
+        uint32_t pool = MEM32(PQ_POOL_ARR) + idx * PQ_POOL_STRIDE;
+        c.pool = pool;
+        if (pq_readable(pool, 0x44u)) {
+            c.region = MEM32(pool + 0x38u);
+        }
+    }
+
+    c.have_alloc = pq_amap_take(block, &c);
+
+    /* Double-free: the same block is still on the ring and still a free
+     * chunk. If the chunk is live again (bit 0 clear), the allocation hook
+     * simply missed the reuse; that is not a double free. */
+    {
+        uint32_t i;
+        for (i = 0; i < PQ_RING; i++) {
+            pq_rec *r = &s_ring[i];
+            if (r->seq && r->state == PQ_REC_FREE && r->block == block) {
+                if (!(hs & 1u)) {
+                    r->state = PQ_REC_REUSED;
+                    s_qreuse++;
+                } else {
+                    s_double++;
+                    if (s_logged < PQ_LOG_CAP) {
+                        s_logged++;
+                        pq_line("[poolq] DOUBLE blk=%08X sz=%u pool=%08X "
+                                "prev=%08X size=%08X first(tid=%u ret=%08X seq=%u) "
+                                "second(tid=%u ret=%08X)\n",
+                                block, r->size, r->pool, hp, hs, r->ftid,
+                                r->fret, r->seq, c.ftid, c.fret);
+                    }
+                }
+                break;
+            }
+        }
+    }
+
+    t_ctx = c;
+    if ((s_frees % PQ_STAT_EVERY) == 0u) pq_stats();
+}
+
+/* Called at the free's own LeaveCriticalSection: the free has completed and
+ * the pool lock is still held, so the checksum sees the free's own header
+ * writes (fd/bk, next->prev, next->bit1) and no concurrent free. */
+void ka_pool_q_free_done(void) {
+    pq_ctx c;
+    pq_rec r;
+    uint32_t hs, size, next;
+    if (!t_ctx.active) return;
+    c = t_ctx;
+    t_ctx.active = 0;
+    if (!pq_on()) return;
+    if (!pq_readable(c.block - 8u, 12u)) return;
+
+    hs = MEM32(c.block - 4u);
+    size = hs & ~3u;
+    if (!size || size > 0x10000000u) return;
+    if (size < 0xCu || !pq_readable(c.block, size)) return;
+    next = c.chunk + 4u + size;
+
+    memset(&r, 0, sizeof r);
+    r.seq = ++s_seq;
+    r.state = PQ_REC_FREE;
+    r.idx = c.idx;
+    r.pool = c.pool;
+    r.block = c.block;
+    r.chunk = c.chunk;
+    r.size = size;
+    r.hsize = hs;
+    r.next = next;
+    r.nprev = pq_word(next);
+    r.nsize = pq_word(next + 4u);
+    r.ftid = c.ftid;
+    r.fret = c.fret;
+    r.fsp = c.fsp;
+    r.atid = c.atid;
+    r.aret = c.aret;
+    r.asp = c.asp;
+    r.sum = pq_sum(c.block, size);
+    r.tail[0] = pq_word(c.block + size - 4u);
+    r.tail[1] = pq_word(c.block + size - 8u);
+    r.tail[2] = pq_word(c.block + size - 12u);
+    r.tail[3] = pq_word(c.block + size - 16u);
+    /* A backward coalesce absorbs this chunk into its predecessor: the block
+     * is no longer the head of a free chunk, so a later checksum over it would
+     * compare allocator-owned data. The predecessor's own record covers the
+     * interesting window. */
+    if (r.nprev != r.chunk) {
+        s_merged++;
+        return;
+    }
+    s_rec++;
+    pq_ring_push(&r);
+}
+
+/* Called at the allocator's LeaveCriticalSection (sub_00829000, block in EDI):
+ * record the allocation call site and retire a matching quarantine record. */
+void ka_pool_q_alloc(uint32_t block) {
+    uint32_t i;
+    if (!pq_on()) return;
+    if (!pq_readable(block - 8u, 12u)) return;
+    pq_amap_put(block);
+    for (i = 0; i < PQ_RING; i++) {
+        pq_rec *r = &s_ring[i];
+        if (r->seq && r->state == PQ_REC_FREE && r->block == block) {
+            r->state = PQ_REC_REUSED;
+            r->atid = ka_guest_tid();
+            r->aret = pq_word(g_ebp + 4u);
+            s_qreuse++;
+            break;
+        }
+    }
+}
+
+/* ---- crash dump --------------------------------------------------------- */
+
+/* Synchronous, raw-fd dump from the crash handler: counters, then every ring
+ * record that is still a free chunk of the same size. The verification is the
+ * same one eviction uses, so the fault's own predecessor is judged even if it
+ * was recorded seconds earlier. */
+void ka_pool_q_dump(const char *why) {
+    uint32_t i, n;
+    if (!pq_on()) return;
+    pq_line("[poolq] dump %s frees=%u bit1=%u bit1_prev0=%u bit1_bad=%u "
+            "live_tail=%u rec=%u merged=%u reuse=%u stale=%u ver_ok=%u "
+            "ver_bad=%u double=%u ring=%u seq=%u\n",
+            why ? why : "?", s_frees, s_bit1, s_bit1_prev0, s_bit1_bad,
+            s_live_tail, s_rec, s_merged, s_qreuse, s_qstale, s_qok, s_qbad,
+            s_double, s_count, s_seq);
+    {
+        char line[400];
+        int len = snprintf(line, sizeof line, "[poolq] per-pool frees:");
+        uint32_t k;
+        for (k = 0; k < PQ_POOL_MAX && len > 0 && len < (int)sizeof line - 16; k++) {
+            if (s_pool_n[k])
+                len += snprintf(line + len, sizeof line - (size_t)len, " %u:%u",
+                                k, s_pool_n[k]);
+        }
+        if (len > 0) {
+            line[len++] = '\n';
+            {
+                ssize_t w = write(2, line, (size_t)len);
+                (void)w;
+            }
+        }
+    }
+    n = s_count < PQ_RING ? s_count : PQ_RING;
+    for (i = 0; i < n; i++) {
+        pq_rec *r = &s_ring[(s_head_seq + i) % PQ_RING];
+        if (!r->seq || r->state != PQ_REC_FREE) continue;
+        (void)pq_verify_rec(r, why);
+    }
+    /* The last records, victim or not: the free order around the fault names
+     * the chunk's neighbours even when the checksum matched. */
+    n = s_count < 24u ? s_count : 24u;
+    for (i = 0; i < n; i++) {
+        pq_rec *r = &s_ring[(s_head_seq + s_count - n + i) % PQ_RING];
+        if (!r->seq) continue;
+        pq_line("[poolq] tail #%u blk=%08X sz=%u hdr=%08X st=%u next=%08X "
+                "nprev=%08X ftid=%u fret=%08X atid=%u seq=%u\n",
+                (s_seq - r->seq) + 1u, r->block, r->size, r->hsize, r->state,
+                r->next, r->nprev, r->ftid, r->fret, r->atid, r->seq);
+    }
+}

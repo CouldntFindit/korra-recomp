@@ -49,6 +49,18 @@ void      ka_pool_dump(const char *tag);
  * when the "previous chunk free" link is not a plausible chunk. Default off.
  * debug.korra.poolinject=<free seq>: force that fault state once (A/B only). */
 void      ka_pool_guard_free(uint32_t pool_index, uint32_t block);
+/* Writer-hunt instruments at the pool free (pool_quarantine_android.c),
+ * both default off:
+ *   debug.korra.poolq=1     bounded quarantine ring, full-payload checksum
+ *                           (including [block+size-4]), double-free check on
+ *                           entry, verification at eviction and on a crash;
+ *   debug.korra.poolclass=1 read-only post-lock classifier (debug.korra.poolq
+ *                           independent). Never clears size bit 1. */
+void      ka_pool_q_free_entry(uint32_t pool_index, uint32_t block);
+void      ka_pool_q_free_done(void);          /* at the free's LeaveCS */
+void      ka_pool_q_alloc(uint32_t block);    /* at sub_00829000's LeaveCS */
+void      ka_pool_classify_locked(void);      /* after the free's pool lock */
+void      ka_pool_q_dump(const char *why);    /* crash handler, raw fd */
 void      ka_ring_dump(const char *why);
 void      ka_obj_check(void);
 uint32_t  ka_guest_strdup(const char *s);

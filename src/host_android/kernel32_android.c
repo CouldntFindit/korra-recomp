@@ -441,8 +441,12 @@ static void k_EnterCriticalSection(void) {
      * guest ebp is still the function's frame here, so the guard reads the
      * header before the free touches it. Default off (pool_guard_android.c);
      * plumbed before cs_of so the header is read outside the pool lock. */
-    if (g_cur_func == 0x00828D80u)
+    if (g_cur_func == 0x00828D80u) {
         ka_pool_guard_free(MEM32(g_ebp + 8u), MEM32(g_ebp + 0xCu));
+        /* Writer-hunt quarantine entry: reads the header and the allocation
+         * record before the pool lock; default off. */
+        ka_pool_q_free_entry(MEM32(g_ebp + 8u), MEM32(g_ebp + 0xCu));
+    }
     m = cs_of(arg);
     if (m) {
         /* The uncontended case must not touch the machine lock. The contended
@@ -473,6 +477,14 @@ static void k_EnterCriticalSection(void) {
     RETV(1);
 }
 static void k_LeaveCriticalSection(void) {
+    /* The pool allocator and the pool free both release their lock as the
+     * last action of the lifted function, with the block still in EDI (alloc)
+     * or its own frame (free); these are the host-visible return points the
+     * quarantine instrument needs (default off). */
+    if (g_cur_func == 0x00829000u)
+        ka_pool_q_alloc(g_edi);
+    else if (g_cur_func == 0x00828D80u)
+        ka_pool_q_free_done();
     pthread_mutex_t *m = cs_of(A32(0));
     if (m) pthread_mutex_unlock(m);
     RETV(1);
