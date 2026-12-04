@@ -68,23 +68,33 @@ typedef struct {
     uint64_t t0, t1;
     ka_wait_result r;
     int started, done;
+    int qforce;
 } waiter_arg;
 
 static void *waiter_main(void *p) {
     waiter_arg *w = (waiter_arg *)p;
     __atomic_store_n(&w->started, 1, __ATOMIC_RELEASE);
     w->t0 = mono_ms();
-    w->r = ka_obj_wait(w->h, w->ms, test_sleep);
+    if (w->qforce)
+        w->r = ka_obj_wait_ev(w->h, w->ms, NULL, NULL, NULL);
+    else
+        w->r = ka_obj_wait(w->h, w->ms, test_sleep);
     w->t1 = mono_ms();
     __atomic_store_n(&w->done, 1, __ATOMIC_RELEASE);
     return NULL;
 }
 
-static int start_waiter(waiter_arg *w, pthread_t *t, uint32_t h, uint32_t ms) {
+static int start_waiter_ex(waiter_arg *w, pthread_t *t, uint32_t h, uint32_t ms,
+                           int qforce) {
     memset(w, 0, sizeof *w);
     w->h = h;
     w->ms = ms;
+    w->qforce = qforce;
     return pthread_create(t, NULL, waiter_main, w) == 0 ? 0 : -1;
+}
+
+static int start_waiter(waiter_arg *w, pthread_t *t, uint32_t h, uint32_t ms) {
+    return start_waiter_ex(w, t, h, ms, 0);
 }
 
 static int wait_started(waiter_arg *w) {
@@ -495,16 +505,142 @@ static void sc_x3(void) {
     ka_obj_close(hs[0]);
 }
 
+/* ---- Stage 1 queue scenarios (Q1-Q4) ----------------------------------- */
+
+/* Q1: land the SetEvent in the window after the gate is released and before
+ * the re-test that precedes the block. This is the no-lost-wake check: the
+ * state, not a token, carries the signal, so the re-test consumes it. */
+static uint32_t g_q1_h;
+static int g_q1_hit;
+static void q1_pre_block(uint32_t h) {
+    if (h == g_q1_h) {
+        g_q1_hit++;
+        ka_obj_set(h);
+    }
+}
+static void sc_q1(void) {
+    uint32_t ev = ka_obj_new(KA_OBJ_EVENT, 0, 0);
+    ka_wait_qhooks qh;
+    ka_wait_result r = { KA_WAIT_FAILED, 0, 0 };
+    uint64_t t0 = 0, el = 0;
+    int ok = ev != 0;
+    memset(&qh, 0, sizeof qh);
+    qh.pre_block = q1_pre_block;
+    g_q1_h = ev;
+    g_q1_hit = 0;
+    if (ok) {
+        t0 = mono_ms();
+        r = ka_obj_wait_ev(ev, 500, &qh, NULL, NULL);
+        el = mono_ms() - t0;
+    }
+    ok = ok && r.result == KA_WAIT_OBJECT_0 && g_q1_hit == 1 && el < 100;
+    report("Q1", ok, "pre-block set: hook %d, woke %u in %llu ms",
+           g_q1_hit, r.consumed, (unsigned long long)el);
+    if (ev) ka_obj_close(ev);
+}
+
+/* Q2: nine waiters, eight auto-reset sets -> eight wakes, one timeout. The
+ * sets are spaced past a consume so the second set is a genuine second set,
+ * not the no-accumulation no-op measured by A4. */
+static void sc_q2(void) {
+    uint32_t ev = ka_obj_new(KA_OBJ_EVENT, 0, 0);
+    waiter_arg w[9];
+    pthread_t t[9];
+    uint32_t woke = 0, timed = 0;
+    int i, ok = ev != 0, started = 0, joined_ok = 1;
+    memset(w, 0, sizeof w);
+    if (ok) {
+        for (i = 0; i < 9; i++)
+            if (start_waiter_ex(&w[i], &t[i], ev, 1200, 1) != 0) ok = 0;
+    }
+    if (ok) {
+        for (i = 0; i < 9; i++)
+            if (wait_started(&w[i]) == 0) started++;
+        ok = started == 9;
+        test_sleep(60);        /* let all nine reach the condvar */
+        for (i = 0; i < 8; i++) {
+            ka_obj_set(ev);
+            test_sleep(30);
+        }
+        for (i = 0; i < 9; i++)
+            if (!join_waiter(&w[i], t[i], 2000)) joined_ok = 0;
+        if (!joined_ok) ok = 0;
+        for (i = 0; i < 9; i++) {
+            if (w[i].r.result == KA_WAIT_OBJECT_0) woke++;
+            else if (w[i].r.result == KA_WAIT_TIMEOUT) timed++;
+        }
+        ok = ok && woke == 8 && timed == 1;
+    }
+    report("Q2", ok, "9 waiters / 8 sets: %u woke, %u timed out", woke, timed);
+    if (joined_ok) ka_obj_close(ev);
+}
+
+/* Q3: release(3) with two waiters wakes exactly two and leaves count 1; the
+ * next wait takes the remaining count to 0. */
+static void sc_q3(void) {
+    uint32_t sem = ka_obj_new_sem(0, 8);
+    waiter_arg w1, w2;
+    pthread_t t1, t2;
+    ka_obj snap = {0};
+    ka_wait_result r3 = { KA_WAIT_FAILED, 0, 0 };
+    uint32_t prev = 0, c1 = 0, c2 = 0;
+    int idx, ok = sem != 0, j1 = 0, j2 = 0;
+    if (ok) ok = start_waiter_ex(&w1, &t1, sem, 600, 1) == 0
+             && start_waiter_ex(&w2, &t2, sem, 600, 1) == 0;
+    if (ok) {
+        ok = wait_started(&w1) == 0 && wait_started(&w2) == 0;
+        test_sleep(60);
+        ok = ka_obj_release_sem(sem, 3, &prev) && ok;
+        j1 = join_waiter(&w1, t1, 2000);
+        j2 = join_waiter(&w2, t2, 2000);
+        if (!j1 || !j2) ok = 0;
+        ka_obj_snapshot(sem, &snap, &idx);
+        c1 = (uint32_t)snap.count;
+        r3 = ka_obj_wait_ev(sem, 0, NULL, NULL, NULL);
+        ka_obj_snapshot(sem, &snap, &idx);
+        c2 = (uint32_t)snap.count;
+        ok = ok && w1.r.result == KA_WAIT_OBJECT_0
+                && w2.r.result == KA_WAIT_OBJECT_0
+                && c1 == 1 && r3.result == KA_WAIT_OBJECT_0 && c2 == 0;
+    }
+    report("Q3", ok, "release(3) with 2 waiters: count 3->%u, next wait %u, "
+           "count %u", c1, r3.result, c2);
+    if (j1 && j2) ka_obj_close(sem);
+}
+
+/* Q4: 1,000 set/wait cycles over two auto-reset events (2,000 waits). */
+static void sc_q4(void) {
+    uint32_t e1 = ka_obj_new(KA_OBJ_EVENT, 0, 0);
+    uint32_t e2 = ka_obj_new(KA_OBJ_EVENT, 0, 0);
+    uint64_t t0, el;
+    int i, fail = 0, ok = e1 != 0 && e2 != 0;
+    t0 = mono_ms();
+    for (i = 0; i < 1000; i++) {
+        ka_obj_set(e1);
+        if (ka_obj_wait_ev(e1, 0, NULL, NULL, NULL).result != KA_WAIT_OBJECT_0) fail++;
+        ka_obj_set(e2);
+        if (ka_obj_wait_ev(e2, 0, NULL, NULL, NULL).result != KA_WAIT_OBJECT_0) fail++;
+    }
+    el = mono_ms() - t0;
+    ok = ok && fail == 0;
+    report("Q4", ok, "2000 round trips in %llu ms, fail=%d",
+           (unsigned long long)el, fail);
+    if (e1) ka_obj_close(e1);
+    if (e2) ka_obj_close(e2);
+}
+
 int ka_wait_selftest(void) {
     char v[PROP_VALUE_MAX];
     if (__system_property_get("debug.korra.waittest", v) <= 0 || v[0] != '1') return 0;
     g_pass = g_total = 0;
-    ka_log("[wait-selftest] start (18 scenarios, debug.korra.waittest=1)");
+    ka_log("[wait-selftest] start (22 scenarios: 18 Stage 0 + 4 queue, "
+           "debug.korra.waittest=1)");
     sc_a1(); sc_a2(); sc_a3(); sc_a4();
     sc_m1(); sc_m2(); sc_m3();
     sc_s1(); sc_s2(); sc_s3(); sc_s4(); sc_s5();
     sc_t1(); sc_t2(); sc_t3();
     sc_x1(); sc_x2(); sc_x3();
+    sc_q1(); sc_q2(); sc_q3(); sc_q4();
     ka_log("[wait-selftest] %d/%d PASS", g_pass, g_total);
     return g_pass == g_total ? 0 : 1;
 }

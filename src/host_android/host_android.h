@@ -239,6 +239,7 @@ uint64_t ka_fp_begin(void);
 void     ka_fp_end_present(uint64_t t0);
 void     ka_fp_end_sleep(uint64_t t0, uint32_t ms);
 void     ka_fp_wait_done(uint64_t t0);
+void     ka_fp_block(uint64_t ns);
 void     ka_fp_lock_waited(uint64_t ns);
 void     ka_fp_cs_waited(uint64_t ns);
 void     ka_fp_icx(void);

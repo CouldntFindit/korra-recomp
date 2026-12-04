@@ -78,6 +78,8 @@ static unsigned g_sleep_calls, g_sleep_zero, g_sleep_one, g_sleep_many;
 static uint32_t g_sleep_arg_max;
 static uint64_t g_wait_sum, g_wait_max;      /* WaitForSingleObject poll loops */
 static unsigned g_wait_calls;
+static uint64_t g_blk_sum, g_blk_max;        /* parked on the wait queue (blk) */
+static unsigned g_blk_calls;
 static uint64_t g_lock_sum, g_lock_max;      /* blocked acquiring the machine */
 static unsigned g_lock_calls;
 static uint64_t g_cs_sum, g_cs_max;          /* blocked on a guest critical section */
@@ -193,9 +195,10 @@ static void report(uint64_t now) {
     double pres_avg = g_n ? (double)g_pres_sum / (double)g_n / 1e6 : 0.0;
     double sleep_avg = g_n ? (double)g_sleep_sum / (double)g_n / 1e6 : 0.0;
     double wait_avg = g_n ? (double)g_wait_sum / (double)g_n / 1e6 : 0.0;
+    double blk_avg = g_n ? (double)g_blk_sum / (double)g_n / 1e6 : 0.0;
     double lock_avg = g_n ? (double)g_lock_sum / (double)g_n / 1e6 : 0.0;
     double cs_avg = g_n ? (double)g_cs_sum / (double)g_n / 1e6 : 0.0;
-    double guest_avg = dt_avg - pres_avg - sleep_avg - lock_avg - cs_avg;
+    double guest_avg = dt_avg - pres_avg - sleep_avg - blk_avg - lock_avg - cs_avg;
     double clk_rate = (g_have_prev && secs > 0.0)
                     ? (double)(uint32_t)(tick - g_tick_last) / 3.0 / secs : 0.0;
     unsigned calls_per_frame = g_n ? (ka_import_calls() - g_calls_last + g_n / 2) / g_n : 0;
@@ -211,7 +214,7 @@ static void report(uint64_t now) {
     n = snprintf(line, sizeof line,
                  "[perf] t=%llus n=%u dt=%.1f/%.1f/%.1fms long50=%u long100=%u "
                  "present=%.1f/%.1fms sleep=%.1f/%.1fms wait=%.1f/%.1fms "
-                 "lock=%.1f/%.1fms cs=%.1f/%.1fms guest=%.1fms "
+                 "blk=%.1f/%.1fms lock=%.1f/%.1fms cs=%.1f/%.1fms guest=%.1fms "
                  "calls=%u/f clk=%.0f/s int=%u mode=%u cpu=%.0f%% thr=%u "
                  "slp=%u(0:%u,1:%u,mx%u) wt=%u csn=%u icx=%u\n",
                  (unsigned long long)((now - g_t0) / 1000000000ull),
@@ -223,6 +226,7 @@ static void report(uint64_t now) {
                  pres_avg, (double)g_pres_max / 1e6,
                  sleep_avg, (double)g_sleep_max / 1e6,
                  wait_avg, (double)g_wait_max / 1e6,
+                 blk_avg, (double)g_blk_max / 1e6,
                  lock_avg, (double)g_lock_max / 1e6,
                  cs_avg, (double)g_cs_max / 1e6,
                  guest_avg, calls_per_frame, clk_rate,
@@ -239,6 +243,8 @@ static void report(uint64_t now) {
     g_sleep_arg_max = 0;
     g_wait_sum = g_wait_max = 0;
     g_wait_calls = 0;
+    g_blk_sum = g_blk_max = 0;
+    g_blk_calls = 0;
     g_lock_sum = g_lock_max = 0;
     g_lock_calls = 0;
     g_cs_sum = g_cs_max = 0;
@@ -355,6 +361,17 @@ void ka_fp_wait_done(uint64_t t0) {
     g_wait_sum += d;
     g_wait_calls++;
     if (d > g_wait_max) g_wait_max = d;
+}
+
+/* Parked on the wait queue (kernel32's wait_gate_relock): the render thread's
+ * share of the frame spent with the machine lock released and the wait state
+ * not yet ready. On the poll arm this bucket is 0; on the queue arm it is the
+ * successor to the old sleep+lock-re-entry split. */
+void ka_fp_block(uint64_t ns) {
+    if (!g_on || !g_render_tid || gettid() != g_render_tid) return;
+    g_blk_sum += ns;
+    g_blk_calls++;
+    if (ns > g_blk_max) g_blk_max = ns;
 }
 
 /* Blocked in mach_enter(): another guest thread held the machine. This is the

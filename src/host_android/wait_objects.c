@@ -17,15 +17,83 @@
  * handle; a closed handle's slot can be recycled by ka_obj_new, so no pointer
  * captured before a sleep is ever used to consume.
  */
+#define _GNU_SOURCE
+#include <errno.h>
 #include <pthread.h>
 #include <stdint.h>
 #include <string.h>
+#include <sys/system_properties.h>
+#include <time.h>
 
 #include "host_android.h"
 #include "wait_objects.h"
 
 static ka_obj g_obj[KA_OBJ_MAX];
 static pthread_mutex_t g_obj_lock = PTHREAD_MUTEX_INITIALIZER;
+
+/* ---- Stage 1 wake channel ---------------------------------------------- *
+ * One condvar per object slot, always used with g_obj_lock. The state
+ * (signaled/count) carries the signal; the condvar only removes the poll. A
+ * signal issued under g_obj_lock cannot be lost: a waiter that re-tested and
+ * decided to block holds g_obj_lock continuously into pthread_cond_wait, so
+ * the signaler cannot interleave between the test and the block.
+ *
+ * `gen` invalidates a waiter when its slot is closed or recycled: the waiter
+ * wakes, sees a different generation, and returns FAILED without consuming or
+ * decrementing the new object's waiter count. */
+typedef struct {
+    pthread_cond_t cv;
+    int      inited;
+    unsigned waiters;
+    unsigned gen;
+    uint64_t sig_ns;     /* last signal, for the worst set->wake number */
+} ka_wq_slot;
+static ka_wq_slot g_wq[KA_OBJ_MAX];
+
+static uint64_t q_mono_ns(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
+}
+
+/* Caller holds g_obj_lock. */
+static void wq_init_locked(unsigned i) {
+    pthread_condattr_t a;
+    if (g_wq[i].inited) return;
+    pthread_condattr_init(&a);
+    pthread_condattr_setclock(&a, CLOCK_MONOTONIC);
+    pthread_cond_init(&g_wq[i].cv, &a);
+    pthread_condattr_destroy(&a);
+    g_wq[i].inited = 1;
+}
+
+/* Cumulative queue counters, printed once a second by ka_waitq_report(). */
+static unsigned q_waits, q_wakes, q_spurious, q_timeouts, q_fail;
+static unsigned q_peak;
+static uint64_t q_wake_max;
+static uint64_t q_last_report;
+
+int ka_waitq_on(void) {
+    static int on = -1;
+    if (on < 0) {
+        char v[PROP_VALUE_MAX] = {0};
+        __system_property_get("debug.korra.waitq", v);
+        on = (v[0] == '1') ? 1 : 0;
+        ka_log("[waitq] mode=%s (debug.korra.waitq=%d)",
+               on ? "queue" : "1ms poll", on);
+    }
+    return on;
+}
+
+void ka_waitq_report(void) {
+    uint64_t now = q_mono_ns();
+    if (q_last_report && now - q_last_report < 1000000000ull) return;
+    if (!q_last_report) { q_last_report = now; return; }
+    q_last_report = now;
+    ka_log("[waitq] waits=%u woke=%u spurious=%u timeouts=%u fail=%u peak=%u "
+           "wake_max=%lluus", q_waits, q_wakes, q_spurious, q_timeouts, q_fail,
+           q_peak, (unsigned long long)(q_wake_max / 1000ull));
+}
 
 /* Caller holds g_obj_lock. */
 static ka_obj *obj_at(uint32_t h) {
@@ -48,6 +116,10 @@ static uint32_t obj_create_locked(int kind, int manual, int initial) {
             g_obj[i].count = initial;
             g_obj[i].maxcount = 0;
             g_obj[i].owned = 0;
+            wq_init_locked(i);
+            g_wq[i].waiters = 0;
+            g_wq[i].gen++;
+            g_wq[i].sig_ns = 0;
             return i + 1;
         }
     }
@@ -95,8 +167,15 @@ int ka_obj_close(uint32_t h) {
     pthread_mutex_lock(&g_obj_lock);
     o = obj_at(h);
     if (o) {
+        unsigned i = (unsigned)(o - g_obj);
         o->used = 0;
         o->owned = 0;
+        /* Teardown wake: every waiter on the old object returns FAILED. The
+         * generation bump keeps a waiter from touching a recycled slot's
+         * waiter count. */
+        g_wq[i].gen++;
+        g_wq[i].waiters = 0;
+        if (g_wq[i].inited) pthread_cond_broadcast(&g_wq[i].cv);
     }
     pthread_mutex_unlock(&g_obj_lock);
     return o != NULL;
@@ -111,7 +190,22 @@ int ka_obj_set(uint32_t h) {
      * already signaled is a no-op, exactly like ResetEvent before the next
      * wait. A non-event handle is not settable (Windows answers FALSE). */
     if (o && o->kind == KA_OBJ_EVENT) {
+        unsigned i = (unsigned)(o - g_obj);
+        int was = o->signaled;
         o->signaled = 1;
+        if (g_wq[i].inited) {
+            if (o->manual) {
+                /* The only broadcast object class. */
+                g_wq[i].sig_ns = q_mono_ns();
+                pthread_cond_broadcast(&g_wq[i].cv);
+            } else if (!was && g_wq[i].waiters) {
+                /* Auto-reset: one set enables exactly one wait, never a
+                 * counting semaphore; a set that changes nothing wakes no
+                 * one (the state is already there for the next wait). */
+                g_wq[i].sig_ns = q_mono_ns();
+                pthread_cond_signal(&g_wq[i].cv);
+            }
+        }
         ok = 1;
     }
     pthread_mutex_unlock(&g_obj_lock);
@@ -150,6 +244,19 @@ int ka_obj_release_sem(uint32_t h, uint32_t count, uint32_t *previous) {
         if (previous) *previous = (uint32_t)o->count;
         o->count += (int)count;
         o->signaled = o->count > 0;
+        /* Wake one waiter per available count, never more: a release of 3
+         * with 2 waiters wakes both and leaves count 1. */
+        {
+            unsigned i = (unsigned)(o - g_obj);
+            unsigned wake = (unsigned)o->count < g_wq[i].waiters
+                          ? (unsigned)o->count : g_wq[i].waiters;
+            if (wake && g_wq[i].inited) {
+                unsigned k;
+                g_wq[i].sig_ns = q_mono_ns();
+                for (k = 0; k < wake; k++)
+                    pthread_cond_signal(&g_wq[i].cv);
+            }
+        }
         ok = 1;
     }
     pthread_mutex_unlock(&g_obj_lock);
@@ -225,7 +332,150 @@ ka_wait_result ka_obj_wait_ex(uint32_t h, uint32_t ms, ka_wait_sleep_fn sleep,
     }
 }
 
+/* ---- event-driven wait (Stage 1 queue) --------------------------------- */
+
+ka_wait_result ka_obj_wait_ev(uint32_t h, uint32_t ms,
+                              const ka_wait_qhooks *hooks,
+                              ka_wait_poll_fn poll, void *poll_ctx) {
+    ka_wait_result r;
+    ka_obj *o;
+    unsigned idx = 0, gen = 0, slices = 0;
+    uint64_t t0, deadline = 0, gate_t0 = 0;
+    int gate = 0, hook_done = 0, woke = 0;
+
+    r.result = KA_WAIT_TIMEOUT;
+    r.polls = 0;
+    r.consumed = 0;
+    t0 = q_mono_ns();
+    if (ms != KA_WAIT_INFINITE) deadline = t0 + (uint64_t)ms * 1000000ull;
+
+    /* First test while the caller still holds the machine lock: a ready
+     * object costs no lock hand-over at all. */
+    pthread_mutex_lock(&g_obj_lock);
+    o = obj_at(h);
+    if (!o) {
+        pthread_mutex_unlock(&g_obj_lock);
+        r.result = KA_WAIT_FAILED;
+        q_fail++;
+        return r;
+    }
+    if (consume_ready(o)) {
+        pthread_mutex_unlock(&g_obj_lock);
+        r.result = KA_WAIT_OBJECT_0;
+        r.consumed = 1;
+        q_waits++;
+        return r;
+    }
+    idx = (unsigned)(o - g_obj);
+    gen = g_wq[idx].gen;
+    wq_init_locked(idx);
+    g_wq[idx].waiters++;
+    if (g_wq[idx].waiters > q_peak) q_peak = g_wq[idx].waiters;
+    pthread_mutex_unlock(&g_obj_lock);
+
+    /* Lock order (plan 5.2): the object lock is not held while the machine
+     * lock is released or re-taken, and the machine lock is not held while
+     * blocked. The gate is released once for the whole wait. */
+    if (hooks && hooks->gate_unlock) {
+        gate = 1;
+        gate_t0 = q_mono_ns();
+        hooks->gate_unlock();
+    }
+    if (hooks && hooks->pre_block && !hook_done) {
+        hook_done = 1;
+        hooks->pre_block(h);   /* no lock held: Q1 lands a SetEvent here */
+    }
+
+    for (;;) {
+        int rc;
+        uint64_t now, target;
+        struct timespec ts;
+
+        pthread_mutex_lock(&g_obj_lock);
+        if (g_wq[idx].gen != gen) {
+            pthread_mutex_unlock(&g_obj_lock);
+            r.result = KA_WAIT_FAILED;
+            q_fail++;
+            goto out;
+        }
+        o = obj_at(h);
+        if (!o) {
+            g_wq[idx].waiters--;
+            pthread_mutex_unlock(&g_obj_lock);
+            r.result = KA_WAIT_FAILED;
+            q_fail++;
+            goto out;
+        }
+        /* Re-test under the object lock immediately before blocking (and on
+         * every wake). The state carries the signal, so a set that landed in
+         * any window is consumed here instead of being lost. */
+        if (consume_ready(o)) {
+            g_wq[idx].waiters--;
+            pthread_mutex_unlock(&g_obj_lock);
+            r.result = KA_WAIT_OBJECT_0;
+            r.consumed = 1;
+            q_waits++;
+            goto out;
+        }
+        now = q_mono_ns();
+        if (deadline && now >= deadline) {
+            g_wq[idx].waiters--;
+            pthread_mutex_unlock(&g_obj_lock);
+            r.result = KA_WAIT_TIMEOUT;
+            q_timeouts++;
+            goto out;
+        }
+        if (woke) {
+            /* A condvar wake that found neither a signal nor a timeout: the
+             * count was taken by a fast-path waiter. Count it; never treat it
+             * as a signal. */
+            q_spurious++;
+            woke = 0;
+        }
+        /* INFINITE is a 1 s slice loop, not a poll: the shim's 2000 ms
+         * main-thread probe keeps its trigger, and the re-test above makes a
+         * slice boundary harmless. */
+        target = now + 1000000000ull;
+        if (deadline && deadline < target) target = deadline;
+        ts.tv_sec = (time_t)(target / 1000000000ull);
+        ts.tv_nsec = (long)(target % 1000000000ull);
+        rc = pthread_cond_timedwait(&g_wq[idx].cv, &g_obj_lock, &ts);
+        pthread_mutex_unlock(&g_obj_lock);
+
+        if (rc == 0) {
+            uint64_t lat = q_mono_ns();
+            q_wakes++;
+            if (g_wq[idx].sig_ns && lat > g_wq[idx].sig_ns) {
+                lat -= g_wq[idx].sig_ns;
+                if (lat > q_wake_max) q_wake_max = lat;
+            }
+            woke = 1;
+        } else if (rc != ETIMEDOUT) {
+            /* EINVAL etc. must not spin; the re-test and deadline decide. */
+            struct timespec y = { 0, 1000000L };
+            nanosleep(&y, NULL);
+        }
+        now = q_mono_ns();
+        if (rc == ETIMEDOUT) {
+            unsigned whole = (unsigned)((now - t0) / 1000000000ull);
+            if (whole > slices) {
+                slices = whole;
+                r.polls = slices;
+                if (poll) poll(slices * 1000u, poll_ctx);
+            }
+        }
+    }
+
+out:
+    if (gate) {
+        if (hooks && hooks->gate_relock) hooks->gate_relock();
+    }
+    ka_waitq_report();
+    return r;
+}
+
 ka_wait_result ka_obj_wait(uint32_t h, uint32_t ms, ka_wait_sleep_fn sleep) {
+    if (ka_waitq_on()) return ka_obj_wait_ev(h, ms, NULL, NULL, NULL);
     return ka_obj_wait_ex(h, ms, sleep, NULL, NULL);
 }
 

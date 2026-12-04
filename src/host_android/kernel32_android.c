@@ -1111,6 +1111,21 @@ static void wait_poll_probe(uint32_t polls, void *arg) {
         }
     }
 }
+/* The queue's machine-lock gate: the same full-depth unwind guest_sleep_ms
+ * performs, timed into the frame probe's blk bucket. Only the wait path uses
+ * it; it is thread-local because one guest thread can be inside one wait. */
+static __thread int t_wait_gate_depth;
+static __thread uint64_t t_wait_gate_t0;
+static void wait_gate_unlock(void) {
+    t_wait_gate_depth = 0;
+    t_wait_gate_t0 = ka_fp_on() ? ka_fp_now() : 0;
+    while (ka_spine_depth() > 0) { mach_leave(); t_wait_gate_depth++; }
+}
+static void wait_gate_relock(void) {
+    if (t_wait_gate_t0) { ka_fp_block(ka_fp_now() - t_wait_gate_t0); t_wait_gate_t0 = 0; }
+    while (t_wait_gate_depth-- > 0) mach_enter();
+}
+
 static void k_WaitForSingleObject(void) {
     uint32_t h = A32(0), ms = A32(1);
     ka_obj snap;
@@ -1180,10 +1195,17 @@ static void k_WaitForSingleObject(void) {
         /* Stage 0 keeps the 1 ms poll and passes the guest sleep: the state
          * machine re-resolves the handle under g_obj_lock every poll and
          * consumes the signal there, so a window that vanishes mid-wait is
-         * answered as a timeout, not consumed through a stale pointer. */
-        wr = ka_obj_wait_ex(h, ms, wait_poll_sleep, wait_poll_probe, &pc);
+         * answered as a timeout, not consumed through a stale pointer.
+         * debug.korra.waitq=1 replaces only the waiting mechanism with the
+         * event-driven queue; the state machine and wake rules are the same. */
+        if (ka_waitq_on()) {
+            ka_wait_qhooks qh = { wait_gate_unlock, wait_gate_relock, NULL };
+            wr = ka_obj_wait_ev(h, ms, &qh, wait_poll_probe, &pc);
+        } else {
+            wr = ka_obj_wait_ex(h, ms, wait_poll_sleep, wait_poll_probe, &pc);
+        }
+        if (wt0) ka_fp_wait_done(wt0);
         if (wr.result != KA_WAIT_OBJECT_0) RET(258u, 2);   /* WAIT_TIMEOUT */
-        if (wr.polls && wt0) ka_fp_wait_done(wt0);
         /* What the slot held when its worker was let through. Only a block whose
          * first dword names a heap object is a pool slot: the engine's
          * per-thread CreateThread parameter blocks also live in the heap
