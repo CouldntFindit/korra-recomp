@@ -7427,3 +7427,171 @@ exercised 2,357 touch events per run, but the four pad zones were not verified
 one by one), D3D9 load-share attribution, and the Android pool-counter reading
 (no such field is logged). Ticket removal, queue, pool guard, pool writer,
 reserved base and `KORRA_PERCPU` remain out and untouched.
+
+## 2026-12-04 (ticket-removal session) - `KORRA_PERCPU=1` hangs the boot deterministically on the oracle (2/2): the back-edge yield is load-bearing, ticket removal stops here
+
+Session scope: the owner-gated ticket-removal ticket. HEAD `996b2dc`
+("docs: status - atomics closed on both hosts, ticket removal owner-gated")
+verified by subject, tree clean, `main...origin/main` 0/0; pcrecomp `korra-base`
+clean at `042250b` (Korra-0013) before the work; `stage1-poolprobe` parked, not
+merged; queue/pool-guard/reserved-base untouched; no relift; no gate tick.
+
+Budget accounting up front: target 240 min, hard ceiling 360; 5 Windows runs +
+2 device runs max; 3 builds max (1 Windows full + 2 APKs); 2 commits max. Spend:
+**3 Windows runs + 2 device runs, 1 incremental Windows build (9 s), 0 APK
+builds, 2 commits** (pcrecomp Korra-0014 + this record). The 5-run soak and the
+campaign were **not run** - the stop rule fired at the W1 A/B (below), so the
+soak's 2 unspent Windows slots stay unspent.
+
+### Step 0 - the ticket re-read, the runtime-check gate, and the scope boundary
+
+Ticket (`native32.c`, pin `042250b`): FIFO ticket `mach_lock` :102-114
+(`MACH_SPIN 4096`, then `WaitOnAddress(&g_tk_serving, ..., 1)` at :110);
+`mach_unlock` :115-128 (`WakeByAddressAll` only when a ticket is queued, :127);
+`mach_enter` :167-190 / `mach_leave` :192-197 (the `t_mach` per-thread state:
+`regs_load` on depth 0->1, `regs_save` on 1->0); `native32_yield` :202-208
+(leave/`SwitchToThread`/enter, no-op unless depth is exactly 1);
+`native_bridge` :312-428 (`native32_pre_hook` :361 held, `mach_leave` :367, the
+callee, `mach_enter` :413, `native32_post_hook` :420 held); guest entry
+`native32_call_guest` :632-640 and `cb_run` :574-590. Yield macro
+`recomp_types.h:1645-1649`: every 65,536th back-edge calls the runtime pointer
+`recomp_yield_hook` (set to `native32_yield` in `native32_init`; on Android to
+`ka_machine_yield` in `main_android.c:63`). Spike inventory rank order
+(2026-12-01, held): engine wait objects 64-70k/s (97.1-97.3 %), D3D9
+13.2-13.5k/s (1.7-1.8 %, 63 % of host-table time), unclassified 15.9-16.7k/s
+(0.9 %), audio 434-448/s, DInput 96-100/s, file+save 6/s, pool critical
+section inside `gap` (pool 73->94 at LOADING).
+
+Runtime-check gate: **PASSED, no relift.** `generate.py:348` emits
+`RECOMP_BACKEDGE()` unconditionally (no flag-dependent emission); the hook is
+a `RECOMP_WEAK` function pointer resolved at startup. Gating the yield inside
+the runtime function changes zero emitted bytes. No `recomp_types.h` touch
+(the header stays read-only per scope), no lifted change.
+
+Scope boundary (reported, not worked around): a `KORRA_PERCPU` that is honored
+on the **device** needs `spine_android.c` (`ka_machine_yield`) and/or
+`main_android.c` (hook assignment) changes, and **all `src/host_android/*`
+content changes except a table lock the decision table names are out of
+scope**. So no device flag binary exists in this ticket: the device leg below
+is ticket-held controls at the current tip (props per spec, reset after),
+which is also what proof-ladder rung 4 needs from this ticket. The Android
+yield cadence additionally fires every 0xFFF imports (`spine_android.c:696`),
+which the flag as specified does not touch.
+
+Soundness boundary (why the pass row was unreachable, recorded before the
+runs): every inter-procedural transfer (`RECOMP_CALL` :1529, `RECOMP_ICALL`
+:1541, `RECOMP_ITAIL` :1577, `RECOMP_RETURN`, `RECOMP_ENTER`) publishes and
+consumes the **shared globals** (`RECOMP_REGS_OUT/IN`, `RECOMP_FLAGS_OUT/IN`,
+`g_cur_func`) under BOTH builds - `LOCAL_REGS` privatizes only function
+bodies, not boundaries. A yield-drop keeps the entry hold (the machine stays
+held across every lifted stretch), so this ticket's flag is a yield-hand-over
+attribution probe, not concurrency; true removal needs per-thread register
+state (the TLS variant was +32 % and reverted; the alternatives are
+lifter/relift work, out of scope). The honest expectation going in was therefore
+the decision table's negative row (dt barely moves) or a hang where a loop
+depends on the yield - and the hang is what the oracle showed.
+
+### The patch (pcrecomp Korra-0014, `5429c7f` on `korra-base`, 11 lines)
+
+`native32.c` only: `static int g_percpu` (default OFF); `native32_init` reads
+`KORRA_PERCPU` once via `GetEnvironmentVariableA` and logs one
+`[percpu] KORRA_PERCPU=1: ...` line; `native32_yield` returns early when set
+(the entry hold, `mach_enter`/`mach_leave`, and the bridge's leave/enter pair
+are byte-identical either way). Fail-closed: unset/malformed = today's ticket
+everywhere. No header, no lifter, no relift. Pin row added to
+`docs/TOOLCHAIN.md`; branch head `042250b` -> `5429c7f`.
+
+Build: `scripts/build_host.ps1 -LocalRegs -Jobs 8`, incremental (only
+`native32.c` stale - no header changed, so `-Clean` was not due), **9 s, exit
+0** (the two C4005 macro-redefinition notes are pre-existing: the file's own
+`#define`s duplicate the script's `/D` flags). `build\run_percpu.exe`,
+SHA-256 `7C88C9AA...`, 161,001,472 B (+512 B over the `F034CA8A...` atomics
+binary - the added branch and log line).
+
+### Rung 1 - selftest + guard (all green, before any run)
+
+`scripts/run_selftest.ps1` **60/60**; `tools/check_content.py --all` **135
+clean**; `tests/check_content_selftest.ps1` **7/7**.
+
+### Rung 2 - W1 depth-1 A/B (untapped 75 s boot, `KORRA_PERF=1 KORRA_TPROBE=1 KORRA_LOCKPROBE=1`, t=6-40 window)
+
+Control (`w1_ctrl`, flag unset, same `7C88C9AA` binary): window +
+`Direct3DCreate9` + **first presents at t=1.1 s** (f=1..4, dt
+25.2/17.1/9.5/17.8 ms); W1 medians **dt 17.2 / main 1.8 ms** (n=34),
+**rel 13,862 / gap 1,387.6 ms/s** (n=27). Against the banked family
+(step-1b `s2s1_a3` 17.40/1.80, rel 13,718, gap 1,388; atomics in-session
+control 18.05/1.90, rel 13,802, gap 1,422): inside the 0.7 ms spread, gap
+within 1 of the step-1b figure. **The Korra-0014 binary with the flag UNSET is
+behaviorally identical to the banked ticket builds** - shipping default
+byte-identical, fail-closed proven. (The task brief's 1,631-1,660 figure is
+the spike session's hand-picked 34-36 s healthy window; the operative bar is
+this in-session control, 1,387.6.)
+
+Percpu (`w1_percpu` + repeat `w1_percpu2`, `KORRA_PERCPU=1`): **`[percpu]` line
+logged, `CreateWindowExA` once at t=1 s, then a hard hang from t=2 s to the
+cap** - tick=0/s, present=0/s, **natcalls=0**, zero `[lock]` lines (no thread
+ever crosses the bridge again), the main thread's EIP pinned in lifted code
+(`host+0x4ED...`/`0x56A...` ranges, both runs) while the other threads park
+in ntdll waits including `0x7A19C` (`WaitOnAddress` = the machine lock). No
+window content, no D3D9 device, no first present: the boot never reaches the
+scene. **Deterministic 2/2** (75 s + 45 s runs), same shape both times.
+
+Mechanism (no RE needed): an early-init lifted spin-wait with no native call
+in its loop holds the ticket from t≈1-2 s; the back-edge yield was its only
+hand-over (the documented Yuri's Revenge class in `recomp_types.h:1631-1639),
+and with the yield gated the thread it waits for never runs. The Android
+`0xFFF`-import cadence yield would not save this shape either - the loop makes
+no import.
+
+Decision table: **row 1 NEGATIVE** (depth-1 diverges catastrophically, far
+beyond the 0.7 ms spread; a table did not break - no table got to run - so no
+table-lock follow-up exists from this ticket) and a **new stall class**
+(deterministic boot hang under the flag, 2/2) - **stop, no soak, no campaign,
+no Stage 3**. "Revert" is satisfied by the fail-closed default: the flag
+stays OFF, nothing ships; Korra-0014 stays committed as the reproducible
+negative record (default-OFF behavior proven identical above). Ticket removal
+never ships in the measuring ticket, per the brief.
+
+### Rung 3 - the 5-run soak: NOT RUN (stop rule, disclosed)
+
+The gate for any batch ("reach the scene before trusting a sample") fails:
+the flag arm never reaches first present. 2 of the 5 Windows slots spent on
+the confirmation repeat; the remaining 3 stay unspent. No power claim is made
+(the 2/2 hang is a determinism observation, not a rate estimate).
+
+### Rung 4 - saves + Hw fed from both hosts' logs
+
+Windows control (`w1_ctrl`, untapped boot): Hw voice fed **4x**
+(`SubmitSourceBuffer` count, same as the atomics baseline); saves untouched
+by an untapped boot, shipping set present - `GameData.dat` **7,856 B** /
+`SystemData.dat` **16 B**.
+Device controls (ticket-held, current tip, props 1/1/30 in-run, reset to
+0/0/30 after - read back both): `guest: entry 0x0077C3B7, dispatch 37327`
+(both, never STUB); **Continue tapped at 75/78 s, LOADING, HUD at 124/112 s,
+active play to the 210 s cap, alive, 0 `[crash]`** (both); Hw voice fed
+**4x/run** (both); saves `GameData.dat` **7,856 B** (rewritten 14:09/14:14
+by each run's own load) / `SystemData.dat` **16 B** (both). Device frame
+shape unchanged (play-state dt ~115-140 ms, wait ~103-127, lock ~53-80,
+thr=56, ~6,240 calls/f - inside the 2026-11-22 reference family).
+
+### Budget actuals
+
+Wall ~150 min (target 240, ceiling 360). **3 Windows runs** (cap 5: control,
+flag, flag-repeat). **2 device runs** (cap 2: ticket-held controls).
+**1 build** (cap 3: Windows `-LocalRegs` incremental, 9 s; 0 APK builds - no
+Android change in scope). **2 commits** (cap 2: pcrecomp `5429c7f`
+Korra-0014, this record). Selftest 60/60, guard 135 + 7/7, `main...origin/main`
+0/0 after push.
+
+### Not verified (explicit)
+
+- The 5-run soak and the >=300 s campaign (stopped by the W1 hang; proposed
+as an explicit follow-up ONLY if a future redesign re-opens the ticket - not
+in this ticket).
+- `WaitOnAddress` threads/sample and `natcalls` under the flag in a state
+that boots (no such state exists with the yield gated).
+- The exact spinner VA (host-side EIP ranges only; a map resolve names TUs,
+not functions, and changes nothing about the verdict).
+- Everything the brief already listed: queue, pool writer + guard shape,
+`cmpxchg8b` opaque-pointer runtime alignment, D3D9 load-share, arm-B audio
+qualification beyond fed-counts, lifecycle HOME->resume, install, touch.

@@ -808,3 +808,5 @@ Append only; newest last. Format: date — attempt — outcome — next idea.
   before repeating a lowering description from a doc; the wrapper's natural
   alignment requirement (8 B for `cas8`) is the real device caveat, not its
   cost.
+
+- 2026-12-04 - Gating `KORRA_PERCPU=1` as a pure back-edge-yield drop while keeping the entry ticket - **hangs the boot 2/2 deterministically** (window created, then a lifted import-free spin holds the ticket from t~2 s; tick=0, natcalls=0, no bridge crossing ever again). A runtime yield gate needs no relift (the hook is a pointer), but the yield is load-bearing for progress, and every inter-procedural transfer still funnels through the shared globals under both builds, so a yield-drop cannot reach the pass row anyway. Do not re-try a yield-only flag expecting concurrency; the next shape is per-thread register state (a lifter/relift change), not a runtime knob.
