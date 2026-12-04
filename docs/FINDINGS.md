@@ -7384,3 +7384,46 @@ guard re-run, 1 selftest-harness run. 1 commit.
   `KORRA_PERCPU` - untouched, still out.
 - The host's 4th-crash risk with ThrottleStop's driver still loaded: not
   retested after a full unload/reboot.
+
+### Addendum (same session, after the user asked for the not-verified list)
+
+**`cmpxchg8b` alignment - narrowed to the pointer contract.** All 10
+`RECOMP_CMPXCHG64` sites are copies of MSVC's `_InterlockedCompareExchange64`
+helper: the argument arrives in `ecx`, the helper reads `[ecx]`/`[ecx+4]` as the
+64-bit comparand, then CASes the same object. Every statically visible call site
+passes an 8-aligned address:
+
+- `obj + 8`, `obj + 0x10`, `obj + 0x28`, `obj + 0x30` (8-multiple struct fields);
+- globals `0x00E46710`, `0x00DC0BB8`, `0x00E9FA50`, `0x00EA7B80` (low nibble 0);
+- no site uses a 4-mod-8 constant offset.
+
+The remaining callers hand over an opaque pointer (`eax`/`esi`/`edx` or a stack
+slot); those inherit the `__int64*` contract the CRT helper is written against
+(MSVC x86 aligns `__int64` objects to 8). Runtime alignment of those specific
+pointers is still not independently proven, but the constant-offset hazard is
+ruled out.
+
+**Arm-B audio qualification (from `atomB_log`).** IXAudio2 2.7 up, mastering
+voice 2 ch/48 kHz, Hw voice #1 (2 ch float) created and fed 4 buffers with the
+callback credits decrementing 4->0 each block; the CRI voice #2 (2 ch) lived
+1.06-10.18 s; the 6-ch movie voice lived 11.0-21.4 s with `DestroyVoice` on
+both; no audio-related fault. One observation, not investigated: the 6-ch movie
+voice logged `bad sample` (float |x| up to 2.17) at t=15.1 s - an out-of-range
+sample diagnostic, untouched by this ticket.
+
+**HOME->resume - works inside the OS retention window.** A 4 s HOME hop kept
+the same pid (`guest: entry` count 1, 0 crashes): `lifecycle: pause` ->
+`focus lost` -> `low memory` -> `resume` -> `focus gained` ->
+`d3d9: Reset 1280x720 fmt=22 windowed=1 depthfmt=75`, frames 2 -> 2,577 and
+presents 0 -> 978 across the hop. A 12 s hop instead lost the process to lmkd
+(`exit-info reason=3 LOW_MEMORY`, "swap is low"); relaunch cold-booted cleanly
+(new pid, one fresh `guest: entry`, no `[crash]`). So the earlier 12 s result is
+OS reclamation under memory pressure, not an app or atomics defect - but a long
+background stay does not resume the session.
+
+**Still not done:** SAF install (needs the phone's picker UI, or a run that
+uninstalls the tree), per-zone touch semantics (the route and play campaign
+exercised 2,357 touch events per run, but the four pad zones were not verified
+one by one), D3D9 load-share attribution, and the Android pool-counter reading
+(no such field is logged). Ticket removal, queue, pool guard, pool writer,
+reserved base and `KORRA_PERCPU` remain out and untouched.
