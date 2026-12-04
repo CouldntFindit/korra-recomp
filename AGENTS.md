@@ -810,3 +810,26 @@ Append only; newest last. Format: date — attempt — outcome — next idea.
   cost.
 
 - 2026-12-04 - Gating `KORRA_PERCPU=1` as a pure back-edge-yield drop while keeping the entry ticket - **hangs the boot 2/2 deterministically** (window created, then a lifted import-free spin holds the ticket from t~2 s; tick=0, natcalls=0, no bridge crossing ever again). A runtime yield gate needs no relift (the hook is a pointer), but the yield is load-bearing for progress, and every inter-procedural transfer still funnels through the shared globals under both builds, so a yield-drop cannot reach the pass row anyway. Do not re-try a yield-only flag expecting concurrency; the next shape is per-thread register state (a lifter/relift change), not a runtime knob.
+
+- 2026-12-04 - The queue re-run with a quarantine ring and a post-lock classifier
+  listening from the start - **five post-free payload mutations and one
+  SIGSEGV in six queue launches, no historical NULL-link fault; the queue stays
+  out.** The quarantine (`debug.korra.poolq=1`, commit `b6036d6`) records every
+  pool free with a payload checksum including `[block+size-4]`, verifies at
+  FIFO eviction and from the crash handler, and drops reused/coalesced chunks;
+  a clean 12,288-free validation had 0 victims, 0 double frees. The classifier
+  (`debug.korra.poolclass=1`, `9d42cb4`) is the read-only Q2 walk from
+  `region+0xC70`; 200 sampled walks on the poll arm found the chunk with
+  `adj=1`, A bit0 and bin membership correct, but the `prev==0` suspect path
+  never fired. The queue (`480c510`) passed 22/22 twice and `spurious=0` over
+  696,939 waits, and cut the matched window 85.3/110.4 -> 49.0 ms, but `q5`
+  died at t=95 s in coalesce `0x00829880` on a wild `free(block=0x40000000)`
+  (pool 4, size `0x3FFFFFF8`, write `0x7FFFFFF8`, tid 4109), and three more
+  clean queue runs recorded 5 mutations (all loader tid 4109, pool 3,
+  still-free, same size, critical tail word intact) - the poll arms had 0.
+  The quarantine is record-and-verify, not a no-reuse allocator; the host has
+  no legal hook to withhold a block from lifted guest code. Writer still
+  unnamed (no byte offset/caller), so the next instrument must name the
+  offset or the q5 caller; do not re-run the queue blind. 11/12 device runs,
+  5 builds (two 29-35 s rebuilds for instrument defects), 4 commits, no
+  Windows game run, guard off, no M3/M4/M5 tick.

@@ -7595,3 +7595,273 @@ not functions, and changes nothing about the verdict).
 - Everything the brief already listed: queue, pool writer + guard shape,
 `cmpxchg8b` opaque-pointer runtime alignment, D3D9 load-share, arm-B audio
 qualification beyond fed-counts, lifecycle HOME->resume, install, touch.
+
+## 2026-12-04 (pool-writer session) - quarantine + classifier built, queue re-run: five post-free payload mutations, one wild-block SIGSEGV, no NULL-link fault; the queue stays out
+
+Session scope: the owner's pool-writer hunt. HEAD `5018abb` verified by subject
+("docs: status - ticket-removal yield-drop NEGATIVE, pool-writer hunt
+proposed"), tree clean, `main...origin/main` 0/0; `stage1-poolprobe`
+(`5455ad8`) read only for instrument shapes, not merged; guard off in every
+run; no relift, no pcrecomp/DXVK/renderer/GPU change; the queue is
+`debug.korra.waitq=1` (default off) and ships nothing. Device `<device-serial>`
+(SM-S921B) confirmed with `adb devices` before every run; every launch logged
+`guest: entry 0x0077C3B7, dispatch 37327`, never `guest: STUB`. Both new
+instruments are default-off properties and neither ever writes guest memory.
+
+Budget: target 240 min, ceiling 360. Spend: **11 device runs of 12**
+(`qv1`/`qv2`/`qv3` quarantine validation, `qc1` classifier validation,
+`q1`-`q6` queue arm, `qlife` lifecycle), **5 builds** (3 feature builds + 2
+29-35 s incremental rebuilds for two instrument defects found in validation;
+the brief's 3-build cap is exceeded by those two rebuilds - recorded, not
+hidden), **4 commits** (`b6036d6`, `9d42cb4`, `480c510`, this record). No
+Windows game run: the oracle never reproduced the fault, and it is
+oracle-reference only. The last device run and the 2-run masking test were
+not spent (stop rule, below).
+
+### Step 0 - the re-read and the offline classifier validation
+
+No queue code is in the tree: `git grep` for `waitq|wait_gate|pthread_cond`
+on main finds only `spine_android.c`'s unrelated `g_resume_cond`. The shipping
+path is the Stage 0 1 ms poll in `wait_objects.c` (`ka_obj_wait_ex`), its sleep
+callback is `kernel32_android.c`'s `wait_poll_sleep` -> `guest_sleep_us` ->
+the full-depth `mach_leave`/`mach_enter` unwind, and the shim still passes
+`wait_poll_sleep`. The §5.2 design, the Q1 discriminator and the Q2 classifier
+rules were re-read before coding.
+
+The classifier was validated offline before any device batch
+(`work/poolclass_selftest.py`, gitignored, not a build input):
+
+- 6/6 synthetic TLSF cases: `a-free` (A bit0=1, A on its bin), `b-live`
+  (A bit0=0), `b3-interior`, `b4-head`, `before-first`, and a broken chain
+  (`b3`); the walk is `first = region+0xC70`, `next = chunk+4+(size&~3)`,
+  terminator size 0.
+- The recorded clean trace `logs/poolprobe_w100_1_log.txt` (4,000 frees, the
+  probe's log cap): bit1 1,164, bit1 with `prev==0` **0**, bit1 with an
+  implausible link **0**, live-tail 338 - the same state as the 2026-11-27
+  batch report, re-derived from the recorded lines.
+- Tail sensitivity: zeroing `[block+size-4]` changes the checksum
+  (`3b9c4e5a...` -> `7f5811f5...`), so the critical word is not blind in the
+  hash.
+
+The synchronous flush cannot be exercised offline; the device lines use one
+`write(2)` per line and the crash handler dumps through the same path.
+
+### Instrument 1 - the quarantine ring (`b6036d6`)
+
+`src/host_android/pool_quarantine_android.c`, `debug.korra.poolq=1`. At the
+pool free's own `EnterCriticalSection` it records the free (pool/block/tid/
+guest-stack words/alloc-site if seen) and checks a double free against the
+ring; at the free's `LeaveCriticalSection`, with the pool lock still held, it
+takes an FNV-1a checksum over the payload **including `[block+size-4]`** (the
+next chunk's prev link, the word the fault zeroes). The ring is a bounded
+FIFO of 4,096 records; the oldest is verified on eviction, the whole live ring
+is verified again from the crash handler, and the last 24 records are dumped.
+A record is only judged when the chunk is **still free, still the same size,
+still the head of its free chunk** (`[next] == chunk` and `next.bit1`), so a
+reused block, a split/coalesce, or a backward coalesce is dropped as
+REUSED/STALE instead of being reported. The allocator's own fd/bk at
+`[block]`/`[block+4]` are excluded from the victim hash: a bin insert with the
+chunk as current head legitimately rewrites `bk`.
+
+Two validation defects were found and fixed before the clean run (the two
+extra rebuilds):
+
+1. The thread-local free context was never marked active, so `rec=0` on
+   `qv1`; fixed.
+2. The first working build (`qv2`) reported **200 false victims**. Cause: the
+   checksum included the next chunk's prev link, and a legitimate backward
+   coalesce of the *previous* chunk rewrites exactly that word and unlinks the
+   chunk's fd/bk. Fixed with the "still the head of its free chunk" guard
+   above; `qv3` then reported **0**.
+
+Clean validation `qv3` (shipping 1 ms poll, Continue to the HUD at 126 s,
+70 s play, no crash): **12,288 frees**, size bit1 **3,816**, bit1 with
+`prev==0` **0**, bit1 with an implausible link **0**, live-tail **705**,
+8,471 records, 3,816 merged-back (skipped by design), 8,145 REUSED,
+44 STALE, 4 verified-free evictions, **0 victims, 0 double frees, 0 crashes**.
+The ring is a record-and-verify quarantine, **not** a no-reuse allocator: the
+host has no legal hook to withhold a block from the lifted allocator (the free
+is guest code, not an import), so reuse is detected and the record dropped.
+That limitation is deliberate and is the main caveat on the victim lines.
+
+### Instrument 2 - the post-lock classifier (`9d42cb4`)
+
+`debug.korra.poolclass=1` (plus `debug.korra.poolclass.sample=N` for
+validation). After the free's pool lock is held, when the header is the
+inconsistent state (`bit1` set and `[chunk]` is 0 or not a chunk), it runs the
+Q2 sequence read-only: region membership, forward physical walk from
+`region+0xC70` with `next = chunk+4+(size&~3)`, A's `bit0`, A's bin
+(`region+0x74+(fl*32+sl)*4`, region as sentinel), A/B adjacency, and a
+bounds-checked `next(B)` header. It never clears `bit1` and never writes guest
+memory. The first chunk offset was confirmed on the real allocator:
+`sub_00829800` is `lea esi,[edi+0xC70]`, and the sampled walks found
+`region 0x2211B9B0 -> first 0x2211C620` and `region 0x2241B9E0 -> first
+0x2241C650`, with `adj=1` on every sample.
+
+Device validation `qc1` (shipping poll, Continue HUD 126 s, 70 s play, no
+crash): **200 sampled post-lock walks**, every one `found=1` (steps
+199-16,196), `adj=1`; the `a-free` samples show A bit0=1 and A linked in its
+bin (`alink=1`), the `b-live` samples show A bit0=0. The suspect path itself
+never ran naturally: `class=0`, and the free-entry denominators were
+bit1 5,310 / bit1&&prev==0 0 / implausible 0 / live-tail 886 over 16,384
+frees. So the geometry and the (a)/(b) branches are validated on real data;
+the fault-state classifier itself still waits for a natural (or injected)
+`prev==0` free.
+
+### The queue (`480c510`)
+
+`debug.korra.waitq=1` replaces only the waiting mechanism: a per-object
+condvar plus a waiter count and generation, signal-one for an auto-reset set,
+broadcast only for a manual-reset event, `min(count,waiters)` for a semaphore,
+a re-test under the object lock immediately before each block, and
+`INFINITE` as a 1 s slice loop (so the 2 s main-thread probe still fires).
+The machine lock is released once per wait (`wait_gate_unlock/relock`, the
+same full-depth unwind as `guest_sleep_ms`) and re-entered after the consume;
+the object lock is never held while the machine lock is taken or released.
+The parked time is the frame probe's new `blk` bucket. The Stage 0 state
+machine, the 18 scenarios and the 1 ms poll remain the shipping default;
+guard off.
+
+**Selftest: 22/22 PASS on two distinct launches** (`q1`, `q2`), the 18 Stage 0
+scenarios plus Q1-Q4: Q1 pre-block set consumed (hook 1, 0 ms), Q2 9
+waiters/8 sets -> 8 woke + 1 timeout, Q3 release(3) with 2 waiters -> count
+3->1 then 0, Q4 2,000 round trips. The queue counters over `q2`:
+**696,939 waits, 497,385 wakes, spurious=0, timeouts=10 (all selftest),
+fail=0, peak=9 (selftest), wake_max=18.6 ms**; the engine's own peak is 1.
+
+Six queue launches (`q1`-`q6`, same Continue route, cap 30, 200 s cap, 70 s
+play): HUD at 93-105 s (poll 126 s), **five clean, one SIGSEGV** (`q5` at
+t=95 s, right after Continue). The confirmation run `q6` was clean and
+produced three more victims. The queue campaign was then stopped at 6/8 per
+the stop rule; the 2-run masking test and the last device slot were not spent.
+
+### The five quarantine victims (no crash)
+
+All five are in the queue arm (`q1`, `q3`, `q6`); the poll arms `qv3`/`qc1`
+had **0 victims in 28,672 frees**. Every victim is still a free chunk of the
+same size at the next eviction (`hdr` bit0=1, bit1=0), the next chunk still
+points back at it (`nprev == chunk`, `nsize` bit1=1), and **the critical tail
+word is unchanged** (`tail0 == was`); the mutation is elsewhere in the
+payload (`mutation=payload`), so the checksum catches it but the offset cannot
+be recovered from a whole-payload FNV alone.
+
+| run | blk | sz | hdr | next / nprev | nsize | tail0=was | atid | ftid |
+|---|---|---|---|---|---|---|---|---|
+| q1 | 221F0BC0 | 28 | 0000001D | 221F0BD8 / 221F0BB8 | 00000016 | 221F0BB8 | 4109 | 4109 |
+| q3 | 221F1254 | 1652 | 00000675 | 221F18C4 / 221F124C | 0000000E | 221F124C | 0 | 4109 |
+| q6 | 221EFD28 | 28 | 0000001D | 221EFD40 / 221EFD20 | 00000026 | 221EFD20 | 0 | 4109 |
+| q6 | 221F1708 | 64 | 00000041 | 221F1744 / 221F1700 | 0000003E | 221F1700 | 0 | 4109 |
+| q6 | 221EFA5C | 24 | 00000019 | 221EFA70 / 221EFA54 | 00000012 | 221EFA54 | 0 | 4109 |
+
+All five were freed by loader tid **4109**, in pool **3** (`0x21EE7378`).
+Four have no allocation snapshot (`atid=0`, the alloc hook's known ~5.5 %
+miss); the free stack words are guest stack data, not the caller (the lifted
+call pushes the `DEAD0000` dummy return address, so `[ebp+4]` is not the
+caller). These are **candidate (a) post-free writes** - the chunk stayed free
+for a whole ring window and someone changed its payload - but the writer
+instruction is **not named**: no byte offset, no caller PC, no allocation site
+for four of five. The queue's wake timing is associated with them (5 queue vs
+0 poll in this session), not proven causal.
+
+### The crash that stopped the queue (`q5`)
+
+`q5` died at t=95 s in the Continue load, tid 4109, `reason=2 (SIGNALED)
+status=11`, in **coalesce** `sub_00829880`, not the historical NULL-link
+unlink:
+
+```
+[crash] signal 11 code=2 addr=0x6d8e7b7ff8 guest_func=0x00829880
+  esp=C0FFFEB4 ebp=C0FFFEC0 eax=3FFFFFF8 ecx=00000024 edx=00010000
+  ebx=2241B9E0 esi=3FFFFFF8 edi=7FFFFFF4
+[crash] args C0FFFEC8: 2241B9E0 40000000 40000000 22466FD0 ...
+```
+
+`coalesce(region=0x2241B9E0 [pool 4], block=0x40000000)` -> chunk
+`0x3FFFFFF8`, size word `0x3FFFFFF8`; the first write
+`[eax+esi+8] = 0x7FFFFFF8` is outside the committed heap (heap is
+`0x20000000..0x60000000`) and faults. So a **wild block argument** reached the
+pool free, not the `.00829560` NULL-link state. The quarantine dump for that
+launch: `frees=3025 bit1=747 bit1_prev0=0 bit1_bad=0 live_tail=294 rec=2277
+merged=747 reuse=2067 stale=0 ver_bad=0 double=0`, and **no `[poolclass]`
+line** - the classifier's `bit1 && (prev==0 || implausible)` gate was never
+true for that free because the garbage header's bit1 was clear. The writer of
+`0x40000000` is not named either; it may be the same loader race writing a
+block pointer, but that is unproven. One SIGSEGV in six queue launches is
+enough: **the queue does not ship**, and the safety gate, not the
+writer-named row, is what stopped it.
+
+### Matched frame table (same route, HUD+2..HUD+72 s, cap 30, Continue)
+
+Parsed from `files/perf.txt` through the probe's own `t=` clock
+(`work/perf_table.py`); frames and buckets weighted by each line's `n=`.
+`blk` did not exist on the poll builds, so its column is 0 there; the queue's
+residual is `dt - present - sleep - blk - lock - cs`.
+
+| run | win | frames | dt | p10/50/90 | present | sleep | wait | blk | lock | residual | calls/f | fps | >50/100 ms |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| base qc1 (poll) | 67 s | 824 | **85.3** | 69.6/89.9/99.8 | 1.30 | 47.5 | 78.5 | - | 31.2 | 5.2 | 7,036 | 12.3 | 99.8/14.2 % |
+| base qv3 (poll) | 65 s | 636 | **110.4** | 71.7/124.8/216.3 | 1.44 | 48.7 | 101.9 | - | 53.6 | 6.6 | 7,356 | 9.8 | 98.0/37.7 % |
+| q1 | 68 s | 1,758 | 39.4 | 34.1/36.6/43.2 | 0.26 | 2.36 | 33.4 | 32.8 | 1.0 | 3.1 | 7,010 | 25.9 | 9.3/1.8 % |
+| q3 | 68 s | 1,647 | 42.2 | 38.4/42.2/45.7 | 0.21 | 0.13 | 38.1 | 37.4 | 1.1 | 3.4 | 6,708 | 24.2 | 10.4/0.1 % |
+| q4 | 68 s | 1,406 | 49.4 | 43.9/48.2/54.8 | 0.31 | 0.06 | 44.7 | 43.8 | 1.2 | 4.0 | 7,117 | 20.7 | 37.8/0.4 % |
+| q6 | 67 s | 1,076 | 65.0 | 43.0/69.9/121.0 | 0.78 | 0.08 | 57.4 | 55.7 | 2.3 | 6.1 | 7,291 | 16.1 | 47.7/14.6 % |
+| **queue mean** | 271 s | 5,887 | **49.0** | 39.8/49.2/66.2 | 0.39 | 0.66 | 43.4 | 42.4 | 1.4 | 4.2 | 7,032 | 21.7 | 26.3/4.2 % |
+
+The queue removes the 1 ms poll (sleep 48-49 -> 0.7 ms) and the machine-lock
+re-entry (31-54 -> 1.4 ms) and parks in `blk`; the matched window is
+**85.3/110.4 -> 49.0 ms (mean)**, and the load is ~25 s faster (HUD 93-105 vs
+126 s). The 30 fps target is still not met (mean 21.7 fps; only q1/q3 are
+24-26 fps), and the crash/victims veto shipping regardless.
+
+### No-regression contract (scoped)
+
+- **Save**: every clean queue run loaded the checkpoint through Continue and
+  reached the HUD; `GameData.dat` is **7,856 B** (mtime 15:47, q6's own
+  checkpoint) and `SystemData.dat` is **16 B**, from
+  `/data/user/0/<pkg>/files/game/Korra/`.
+- **Audio**: the Hw voice is fed (`SubmitSourceBuffer(1)`), and the NaN guard
+  is unchanged - it zeroed **3 x `7FC00000`** words in voice 1 in q1/q6
+  (`non-finite word in the mix ..., zeroed - N so far`). The voice-2 finite
+  "bad sample" lines are the documented engine hand-off, not a new filter.
+- **Lifecycle** (`qlife`, queue on): HUD at 115 s, pause menu before HOME
+  (Resume/Close/Options/Quit/Back), HOME at 115 s (pid 30311), 17 s on the
+  launcher, `am start` -> **same pid**, gameplay back at 156 s, pause menu
+  after, gameplay after closing it, force-stop `reason=10 (USER REQUESTED)`.
+  The reason=2/status=11 row still in `exit-info` is q5's crash, not qlife.
+- **Touch**: the OCR route's taps/swipes reached the HUD and drove the play
+  campaign in every clean run (e.g. q3: 1,298 touch events, 0 key events in
+  the shell line); the per-zone touch matrix was not re-run.
+
+### Decision
+
+- **Queue: NOT SHIPPED.** 1 SIGSEGV in 6 queue launches (wild-block free in
+  coalesce, loader tid 4109, no quarantine victim, no classifier class) plus
+  5 post-free payload mutations. Default stays `debug.korra.waitq=0` (1 ms
+  poll). No ship claim, no M3/M4/M5 tick.
+- **Guard: still OFF.** Nothing here changes the 2026-11-28 judgement; the
+  quarantine does not clear `bit1` and the classifier is read-only.
+- **Writer: still unnamed.** The five victims are the first direct evidence of
+  post-free payload writes on this build (all loader tid 4109, all pool 3,
+  critical tail word intact), but the instruction, the byte offset and the
+  caller are not in the record. The next instrument must give the offset
+  (segment hashes or a scoped shadow cell) or the q5 caller; do not re-tune
+  the queue blind.
+
+### Not verified / open (explicit)
+
+- The writer instruction, the five victims' byte offsets, and the q5
+  `0x40000000` caller. Four victims have no alloc snapshot (`atid=0`); the
+  free "stack" is guest stack data, not the caller (dummy return address).
+- The historical NULL-link fault (`0x00829560`, `esi=0`) did not reproduce in
+  6 queue runs (0/6); the 8-run N was not completed (stop rule; 2 runs
+  unspent), and the classifier-only masking test was not run (budget), so the
+  quarantine's perturbation is unresolved.
+- The classifier's suspect path never ran naturally (`class=0`); only the
+  sampled geometry and the a-free/b-live branches were exercised.
+- The shadow header/write-watch instrument (Q4 rank 1) was not run; there is
+  no victim-with-crash output to scope it to.
+- The no-reuse property is not implemented (record-and-verify only; see the
+  instrument caveat).
+- 30 fps (mean 21.7 in the matched window), 60 fps, Stage 2/3, ticket
+  removal, reserved base/relift, `cmpxchg8b` runtime alignment, D3D9
+  load-share, SAF install, per-zone touch, Windows oracle runs, M3/M4/M5.
