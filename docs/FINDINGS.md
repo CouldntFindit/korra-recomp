@@ -7980,3 +7980,155 @@ state ... wild=1` line from boot and `guest: entry 0x77C3B7`.
 - Queue shipping, ticket removal / `KORRA_PERCPU`, relift, reserved base,
   `cmpxchg8b` runtime alignment, D3D9 load-share, Windows oracle runs,
   M3/M4/M5 ticks.
+
+## 2026-12-04 (offset-naming session) - per-word tripwires name the offset (pool 3, off 8, x2), writer still unnamed, (b) proposed
+
+Session scope: the owner's offset-naming follow-up to the pool-writer hunt
+(q5-caller outcome). HEAD `70453a7` verified by subject
+("docs: status - q5-caller PARTIAL null, offset-naming proposed"), tree
+clean, `main...origin/main` 0/0; `stage1-poolprobe` (`5455ad8`) read-only
+for shapes, never merged. Ticket held (`KORRA_PERCPU` untouched), guard
+`7902218` default-off and OFF in every run, no relift, no
+pcrecomp/DXVK/renderer/GPU change, 0 Windows game runs (the fault never
+fired on the oracle). Device attached via `adb devices` before every run;
+every launch logged `guest: entry 0x77C3B7, dispatch 37327`, never
+`guest: STUB`. Machine health: one build at a time, no game during the
+link, cold boot + disk check first.
+
+Budget: target 180 min, ceiling 300. Spend: **7 device runs of 8**
+(`c0` poll control, `b1`-`b6` queue batch with `b2` void off-route),
+**1 build** (incremental 22 s, no header touch so no `-Clean`), **2
+commits** (instrument + this record). One spare run unspent (stop rule).
+
+### Step 0 - cheapest evidence first (no build)
+
+- The 5 hunt victims re-read: pool 3, tid 4109, `tail0==was`, still-free /
+  same-size at eviction. **atid 0 decision: it means "allocation site not in
+  the quarantine's own map", not an untracked allocator.** The map is filled
+  only by the `sub_00829000` LeaveCS hook while `poolq=1` (pre-enable
+  allocs miss, 16k open-addressed table, non-hooked alloc paths miss); the
+  hunt's own ~5.5 % miss plus this batch's split (one victim atid 4109, one
+  atid 0, same writer class) confirm lossiness, not a second allocator.
+- The quarantine's ring + FNV path already snapshots whole payloads, so the
+  only addition is checksums at LeaveCS plus a scoped MEM-store watch later.
+  Both are read-only from the shim layer (host-side reads + storage; the
+  hooks already sit in `k_Enter/LeaveCriticalSection` gated on
+  `g_cur_func`): **no per-word shadowing problem, no guest patch needed** -
+  proceed, do not stop.
+
+### Instrument (a) - segment hashes + word shadow (`7366461`)
+
+`src/host_android/pool_quarantine_android.c` only (no header change, no new
+prop; gated under `debug.korra.poolq=1`). At the free's LeaveCS every record
+also takes per-16 B FNV-1a-32 segment checksums over `[block+8,
+block+8+cov)`, cov = min(size-8, 2048), plus a full word shadow for
+payloads with size-8 <= 256. Any eviction/crash whole-sum mismatch then
+emits one `[poolq] OFFSET` line: pool/index/byte-offset/old/new (exact
+words for shadowed payloads; segment hashes + live words above 256 B),
+ftid, the free-time ebp-chain attempt (`from=`, usually empty - lifted
+calls push the `DEAD0000` dummy return, recorded anyway) and atid. One
+build, content guard clean, `check_content_selftest` 7/7,
+`run_selftest` 60/60 (Windows host tree untouched). Pushed `7366461`.
+
+### N before the batch
+
+Victim-class rate from the hunt: 5 events in 6 queue-regime runs
+(~0.83/run; 3/6 runs with >= 1). N = 5 scene-reaching queue runs (expect
+~4 events; P(>= 1 run with a victim) ~ 97 % at 0.5/run) + 1 poll control.
+Queue regime is explicitly needed: the victim class appeared only under
+queue timing (5 queue vs 0 poll in the hunt). Queue stays diagnostic-only,
+default OFF. Props per run: `poolq=1 poolclass=1 poolwild=0 waitq=<arm>
+poolguard=0 perf=1 memtrace=1 fps=30`, values read back before each launch
+and reset to 0/0/0/0/0/0/30 after (verified).
+
+### Control `c0` (poll, `waitq=0`, OCR Continue + 70 s play) - clean
+
+HUD 128 s, 70 s play, alive at cap, force-stopped reason=10. **16,384
+frees, 0 VICTIM, 0 OFFSET** (seg=16,383 hashed: shad=13,314, trunc=908,
+loc=0/word=0/beyond=0/clean=0; bit1 5,007, prev0/bad 0). Save
+`GameData.dat` 7,856 B + `SystemData.dat` 16 B, Hw voice fed
+(`SubmitSourceBuffer(1)`). HUD window (130-200 s) weighted mean 105.7 ms -
+the poll base, comparable to the hunt's 85-110 ms. Instrument validated
+clean with denominators; 0 false positives.
+
+### Batch `b1`-`b6` (queue, `waitq=1`, same OCR Continue route + cap 30)
+
+| run | scene | frees | victim lines | exit |
+|---|---|---|---|---|
+| b1 | HUD, play done | 16,384, seg=16,383 loc=0 | 0/0 | 10 |
+| b2 | VOID off-route (attract/New-Game branch, <4,096 frees) | - | no lines | 10 |
+| b3 | HUD 90 s, 71 s play | 20,480, seg=20,479 loc=0 | 0/0 | 10 |
+| b4 | HUD 105 s, 70 s play | 12,288, seg=12,287 loc=0 | 0/0 | 10 |
+| b5 | HUD 102 s, 71 s play | ~13.5k | **1 VICTIM + 1 OFFSET** | 10 |
+| b6 | HUD 109 s, 71 s play | ~13k, seg=12,287 loc=1 word=1 | **1 VICTIM + 1 OFFSET** | 10 |
+
+HUD-window weighted means: b3 53.9, b4 91.3, b5 93.9, b6 90.5 ms (b1
+~46.7 full-run, HUD second unrecorded) - queue faster on some runs,
+high variance, intermittently near 30 fps: same picture as the q5
+addendum, not a shipping argument.
+
+### The two named offsets (the whole program's first)
+
+`b5` (evict, seq 13172): `blk=221F0288 sz=44 idx=3 pool=21EE7378`
+`tail0=was=221F0280 mutation=payload ftid=4109 atid=4109` /
+`OFFSET kind=word off=8 old=BE6FB989 new=2211B9B0 n=6`
+(BE6FB989-shaped data -> heap pointer; 6 of 9 shadowed words changed).
+
+`b6` (evict, seq 6151): `blk=221F0268 sz=32 idx=3 pool=21EE7378`
+`tail0=was=221F0260 mutation=payload ftid=4109 atid=0` /
+`OFFSET kind=word off=8 old=221F0260 new=41568223 n=5`
+(stale chunk-address word -> data; 5 of 6 words changed; atid 0 = the map
+miss decided in Step 0, same writer class).
+
+Same pool (3), same offset class (first hashed word, payload offset 8),
+same thread (loader 4109), same shape (tail-intact, multi-word payload
+overwrite, neighboring 0x221F02xx blocks across runs = deterministic heap
+layout, circumstantial). `fret=DEAD0000 from=-` in both, as predicted -
+the dummy-return caveat holds, no caller PC available at this layer.
+
+### Decision
+
+- **Offset reproduced, same class x2 - the (b) arming condition is met,
+  but (b) is NOT executed in this ticket.** A scoped store-watch (build 2 +
+  validation control + scoped batch) needs 3-4 more runs; 1 spare remains.
+  Stop per the budget rule; (b) is proposed below, not improvised.
+- Writer PC: UNNAMED (no PC, no chain - the (a) ceiling, stated in Step 0).
+  q5 caller: still unnamed (`poolwild=0` throughout). No scatter (both same
+  pool/offset/thread), so the not-a-single-site row does not fire; no zero
+  batch, so no upper-bound row - the rate is 2 victims in 5 scene runs
+  (~40 % of runs; ~2.6e-5 per segment-hashed free over ~75k).
+- The `reason=2 status=11` line in `b6_exit-info.txt` is STALE history
+  (timestamp 15:44, predates this session); b6's own entry is reason=10
+  force-stop at 18:58. No crash in any of the 7 runs.
+- Queue stays OUT (`waitq=0` default), guard stays OFF, no fix attempted.
+
+### Proposed next (owner to gate): instrument (b)
+
+Tightly scoped store-watch ONLY for the reproducing class: still-free
+pool-3 chunks at payload offset 8 (first hashed word), loader-tid writes,
+capturing the writer PC + `from=` chain with the matching payload offset.
+Suggested shape (not built): mprotect-scoped watch on the exact victim
+address ranges, fault-PC mapped through the lifted map - read-only w.r.t.
+guest code, no broad per-store bitmap (the Q4 hot-path veto stands).
+Budget it as its own ticket: 1 build + validation control + scoped batch.
+
+### Proof ladder
+
+1. selftest 60/60 + content guard clean + guard selftest 7/7 (this
+   session, Windows host tree untouched by the change).
+2. control clean, 0 false positives, denominators logged (16,384 frees /
+   seg 16,383).
+3. first mismatches with pool/index/offset/old/new/tid/stack: b5 + b6
+   above (pool `21EE7378`/idx 3, off 8, old/new words, ftid 4109,
+   fret dummy, from -).
+4. no-regression, scoped: save 7,856/16 B (c0), Hw voice fed (c0),
+   HOME->resume + per-zone touch + install explicitly DEFERRED (spare run
+   unspent; lifecycle last covered by `qlife`, cited not re-spent).
+
+### Not verified / open (explicit)
+
+- The writer PC/instruction (offset named, writer unnamed); the q5 caller;
+  a sane-header wild block; queue shipping; pool guard shape; ticket
+  removal / `KORRA_PERCPU`; relift; reserved base; `cmpxchg8b` runtime
+  alignment; D3D9 load-share; pool-counter field; SAF install; per-zone
+  touch; HOME->resume on this build; Windows game runs (0); M3/M4/M5.

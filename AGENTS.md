@@ -833,3 +833,12 @@ Append only; newest last. Format: date — attempt — outcome — next idea.
   offset or the q5 caller; do not re-run the queue blind. 11/12 device runs,
   5 builds (two 29-35 s rebuilds for instrument defects), 4 commits, no
   Windows game run, guard off, no M3/M4/M5 tick.
+- 2026-12-04 - Offset-naming without a word shadow (whole-payload FNV only)
+  - **cannot name the mutation site**: the quarantine's five hunt victims all
+  read `mutation=payload` with an intact tail word. Fixed with per-16 B
+  segment checksums + a 256 B word shadow at LeaveCS (`7366461`): the next
+  two victims localized to payload offset 8 (first hashed word, pool 3, tid
+  4109, 5-6 words changed, tail intact). `atid=0` is the amap's lossiness
+  (pre-enable/table/non-hooked), not a second allocator. Do not read
+  `fret`/`from=` as the caller (dummy returns); the writer PC needs the
+  scoped store-watch (b), proposed not built.
