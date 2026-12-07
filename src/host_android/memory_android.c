@@ -254,6 +254,11 @@ void ka_heap_stats(uint32_t *hi, uint32_t *free_blocks, uint32_t *free_bytes) {
     if (free_bytes) *free_bytes = g_free_bytes;
 }
 
+/* The probes read guest memory through the reservation, so their readability
+ * test must end at the range mprotect'ed RW (KA_HEAP_BASE + HEAP_SIZE), not at
+ * KA_HEAP_END (the top of the whole window's heap band). */
+uint32_t ka_heap_commit_end(void) { return g_heap_end; }
+
 /* ---- engine pool inspection -------------------------------------------- */
 /* The graphics-init abort is the engine's own memory manager refusing a 16 MB
  * pool, without any host allocation call. Its allocator (vtable 0x0096C930,

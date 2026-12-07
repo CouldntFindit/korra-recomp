@@ -236,7 +236,7 @@ static int pq_readable(uint32_t va, uint32_t n) {
     uint32_t end = va + n;
     if (!va || end < va) return 0;
     if (va >= KA_IMAGE_BASE && end <= KA_IMAGE_BASE + ka_pe_span()) return 1;
-    if (va >= KA_HEAP_BASE && end <= KA_HEAP_END) return 1;
+    if (va >= KA_HEAP_BASE && end <= ka_heap_commit_end()) return 1;
     if (va >= 0xC0000000u && end <= 0xD0000000u) return 1;   /* guest stacks */
     return 0;
 }
