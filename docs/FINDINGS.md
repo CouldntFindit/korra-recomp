@@ -8213,3 +8213,131 @@ Budget: 0 device runs (cap 8), 3 Android builds (cap 4), 4 commits
 (cap 5, this record included), 0 Windows game runs. Phone never appeared
 on USB; this session stopped instead of building an unvalidated signal
 instrument.
+
+## 2026-12-08 (pool-c0-watch session) - c0 control PASSES on the fixed tip; the prescribed single-step re-arm is UNAVAILABLE and perf HW breakpoints are DENIED to the app; the page watch with a fast re-protect builds, boots and faults, and no free-chunk writer was caught in two final-build runs
+
+Session scope: owner's STEP 0-3 (validate the fixed build on-device, then name
+the writer PC). HEAD `27cde54` by subject ("diag(android): count rejected
+pointers at the three heap-bound predicates"), tree clean, `main...origin/main`
+0/0; `stage1-poolprobe` (`5455ad8`) read-only, never merged. Ticket HELD, guard
+OFF, queue OUT, no relift, no pcrecomp/DXVK/renderer change. Phone present
+(`adb devices` non-empty); no serial in this record. Route for every run: OCR
+Continue from the title, then held-gesture play (70 s; 120 s on `w5`).
+
+### STEP 0 - c0 control on `27cde54` (run `c0`, 188 s, props 1/1/30)
+
+Title at 43 s, Story submenu at 77 s, the tutorial HUD ("Light Attack / Heavy
+Attack / Jump") at 116 s, 71 s of play, alive at the cap.
+
+| check | value |
+|---|---|
+| `[poolq] VICTIM` / `OFFSET` / `DOUBLE` | **0 / 0 / 0** |
+| denominators (last stats) | `frees=12288 bit1=3854 bit1_prev0=0 bit1_bad=0 seg=12287(shad=9897 trunc=708 loc=0 word=0 beyond=0 clean=0) ver_ok=1 ver_bad=0` |
+| `[poolq] rejects` | `pool_ok=307/0 slot=383596/0 guard=0/0` (band/total; **band 0**) |
+| saves | `GameData.dat` **7,856 B** (rewritten 02:08 by the load), `SystemData.dat` **16 B** |
+| Hw voice | `[xa2] cb tick(1): credits=4 qcount=3` (12-line cap), voice fed |
+| exit | `reason=10 (USER REQUESTED) subreason=21 (FORCE STOP)` - our force-stop |
+| perf window | `perf.txt` 51 KB; dt 130-155 ms in the play window (the area's usual 7-8 fps) |
+
+The fixed instrument does not trip on the fixed build: a clean 0/0 with
+denominators, so the watch work could start.
+
+### Both re-arm mechanisms measured before building the watch
+
+1. **Single-step re-arm (the prescribed one) does not exist here.** A userspace
+   SIGSEGV handler that unprotects, sets `PSTATE.SS` (bit 21) in the signal
+   context and returns never gets SIGTRAP - the store retires (`work/ss_test*`:
+   `segv=1 trap=0`, value landed; identical with `PSTATE.SSBS` cleared). No
+   userspace single-step, so "unprotect, step, re-protect" cannot be built this
+   way.
+2. **perf_event HW write breakpoints work for the shell, not for the app.** On
+   this device `perf_event_paranoid=-1`, `attr.sigtrap` is rejected (`EINVAL`),
+   but a sampled ring + SIGIO + `PERF_EVENT_IOC_MODIFY_ATTRIBUTES` works and
+   per-thread attach to another thread of the same process is allowed (4 slots;
+   `work/hw_test*`). The first watch build used exactly that. In the app every
+   open failed: run `w1` armed 718 times with `thr=0` and `openfail=63` **per
+   arm** - every thread, every time - while the same binary opened the event
+   under the shell domain. SELinux denies `perf_event_open` to the app. The perf
+   watch is dead for the device; the instrument was rebuilt as the page
+   mechanism.
+
+### The watch that shipped: mprotect + a re-protect spinner
+
+`debug.korra.poolwatch=1` (`pool_quarantine_android.c`, header comment), one
+mechanism, no guest writes, no block withheld:
+
+- at the free's LeaveCS (the quarantine's hook), a pool-3 free in
+  `0x221E0000..0x22200000` with size in {24,28,32,44,64} that left the block the
+  head of a free chunk becomes one of 8 watch records; its page is mprotected
+  `PROT_READ`. The device uses **4 KiB** pages (`sysconf` measured) - the
+  16 KiB/chunk-density premise in the hand-off is wrong for this phone;
+- a store into `[block+8, block+12)` faults on the writing thread; the handler
+  logs `[pw] HIT` with `pc`, `pc - libkorra base`, `g_cur_func`, tid, ftid,
+  `old` (pre-store word), the block header and the sampled words, unprotects and
+  returns;
+- a spinner thread re-protects after a 20 us grace window and logs `[pw] NEW`
+  with the landed value, so old/new are both recorded although the fault is
+  synchronous;
+- stores into `[block, block+8)` are the allocator's own fd/bk (`allocw`), other
+  stores on the page are neighbours (`neigh`); both are stepped the same way;
+- a record is dropped when the block is allocated, freed again, or when a fault
+  finds it no longer a free chunk of the same size (`POST`, so a legal write to
+  a reused chunk is never reported as a writer);
+- `winmax_us` states the longest re-protect window - the only path by which a
+  write can be missed.
+
+### Defects this session found and fixed in the instrument (builds 2-5)
+
+- `w1` (perf build): 0 hits, `thr=0`, `openfail=63/arm` -> SELinux, above.
+- `w2` (first page build): the run died at the Continue load
+  (`reason=2 status=11`). Two defects: (a) the handler classified a fault as
+  "not ours" when a second thread faulted on the same page while `ro` was
+  already 0 (the first handler had cleared it), so a concurrent fault chained to
+  the crash handler and killed the run - classification is now by **page-table
+  membership**, not the `ro` flag; (b) a missing `va` vararg shifted the whole
+  HIT line, and the hit range included fd/bk - both fixed, stores at
+  `block+0..7` are no longer hits.
+- `w3` (membership fix): 194 s, HUD, **0 crash**, arms 1535, hits 5, hitrep 6,
+  neigh 12,308, allocw 306, alloc 1290 - but all 5 hits read `free=0`: writes to
+  *reused* chunks (the alloc revoke misses some paths), and the pend counter
+  could not return to 0 (a second fault before the spinner cleared the flag
+  re-incremented it) so the spinner spun (wins 3.4 M, `winmax` 4.4 ms). Fixed:
+  `pend` incremented only on the 0->1 transition and cleared by exchange; a hit
+  is reported only when the chunk is still a free chunk of the same size
+  (`pw_still_free`), otherwise `POST` + the record is dropped.
+- `w4`/`w5` (final build): 198 s / 251 s, HUD 127 s / 131 s, 70 s / 121 s play,
+  **0 crash**, exit reason=10 in both, saves 7,856/16 B, Hw fed (`cb tick` x12),
+  `pend` drains:
+  - `w4`: arms 724, **hits 0**, POST 1 (`seq=956 blk=221EF378 sz=64
+    sizew=2216D02C` offmod `0x0972A2D8`, func `008293E0`, tid 4109 - a coalesced
+    chunk, not a victim), neigh 7,029, allocw 133, alloc 627, `winmax` 1,797 us;
+  - `w5`: arms 1,394, **hits 0**, POST 11, neigh 25,068, allocw 312, alloc 1,134,
+    pages 9, `winmax` 2,054 us; `[poolq] VICTIM` 0, `OFFSET` 0.
+
+### Result and stop
+
+`c0` PASSES; the page watch is validated end to end (arm, fault, per-class
+counters, no crash, no guest write, saves/audio intact) and **the free-chunk
+writer was not caught** in the two runs under the final build. The quarantine
+itself printed `VICTIM=0` in every clean run this session (`c0`, `w3`, `w4`,
+`w5`), so the target write did not fire in the observed windows at all - the
+2026-12-04 2/5 rate is not reproduced on this build, and the earlier "victims"
+deserve a re-read against the ring fix (`082c4f9`) before they are used as a
+rate. Stated as a bound, not a rate: 0 free-chunk hits in 2 final-build runs
+(449 s under watch, 2,118 arms, 8 records over 4-9 pages, re-protect gaps up to
+~2 ms). This is not an upper bound on the writer, only on what this coverage
+observed.
+
+Not done / not proven: a writer PC for a *free* chunk, a `[poolq] VICTIM` line
+on this build, a confirmation run, the "same class" second catch. The perf route
+stays closed on the device (SELinux) unless the app runs in a domain allowed
+`perf_event_open`; the page route's coverage is bounded by the 8-record ring and
+the re-protect gaps, and a `ptrace`-based tracer (child with PR_SET_PTRACER +
+PTRACE_POKEUSER breakpoints) is the one untried mechanism that could single-step
+properly.
+
+Budget: 6 device runs (`c0`, `w1`-`w5`; cap 8, 2 unspent), **5 Android builds**
+(tip build, perf watch, page watch, membership fix, pend/writer-check fix - 2
+over the 3-build cap, both instrument-defect rebuilds, disclosed), 2 commits
+(instrument + this record), 0 Windows game runs. Props reset to 0/0/30.
+
