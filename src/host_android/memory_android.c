@@ -268,6 +268,29 @@ void ka_heap_stats(uint32_t *hi, uint32_t *free_blocks, uint32_t *free_bytes) {
 uint32_t ka_heap_commit_end(void) { return g_heap_end; }
 
 /* ---- engine pool inspection -------------------------------------------- */
+/* Rejected-pointer denominators (2026-12-08). A link that lands in
+ * 0x60000000..0xE0000000 is inside the 4 GiB reservation but PROT_NONE, so
+ * pool_ok() refuses it; whether that band is reached at all was inference
+ * until this counter. Saturating, incremented on the reject path only, and
+ * it tests the rejected *value* - it never dereferences it.
+ * The guest stack window (0xC0000000..0xD0000000) is mprotect'ed RW inside
+ * that same range, so a stack pointer is not a PROT_NONE hit and is excluded:
+ * the band counter is the gap only, the total still counts every reject. */
+#define KA_STACK_LO 0xC0000000u
+#define KA_STACK_HI 0xD0000000u
+static uint32_t s_pok_rej, s_pok_band;
+static void pok_reject(uint32_t va) {
+    if (s_pok_rej != 0xFFFFFFFFu) s_pok_rej++;
+    if (va >= ka_heap_commit_end() && va < KA_HEAP_END &&
+        !(va >= KA_STACK_LO && va < KA_STACK_HI) &&
+        s_pok_band != 0xFFFFFFFFu)
+        s_pok_band++;
+}
+uint32_t ka_pool_ok_rejects(uint32_t *band) {
+    if (band) *band = s_pok_band;
+    return s_pok_rej;
+}
+
 /* The graphics-init abort is the engine's own memory manager refusing a 16 MB
  * pool, without any host allocation call. Its allocator (vtable 0x0096C930,
  * core 0x0073E9C0) is a segregated-fit pool: class count at +0x58, class heads
@@ -280,7 +303,7 @@ uint32_t ka_heap_commit_end(void) { return g_heap_end; }
  * so Windows is served by that fallback. Dump both, before and after the
  * request, and the delta names the refusal branch. */
 static int pool_ok(uint32_t va) {
-    if (va & 3u) return 0;
+    if (va & 3u) { pok_reject(va); return 0; }
     /* Both pool_u32() below and every list walk in pool_dump_obj() read through
      * this test, so it must end where the pages are actually readable: the
      * committed heap (0x20000000..0x60000000), not KA_HEAP_END. A stale or
@@ -289,6 +312,7 @@ static int pool_ok(uint32_t va) {
      * of being reported as "not a pool". */
     if (va >= KA_HEAP_BASE && va < ka_heap_commit_end()) return 1;
     if (va >= KA_IMAGE_BASE && va < 0x01000000u) return 1;
+    pok_reject(va);
     return 0;
 }
 static uint32_t pool_u32(uint32_t va) { return pool_ok(va) ? MEM32(va) : 0; }

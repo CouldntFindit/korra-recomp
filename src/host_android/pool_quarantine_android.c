@@ -546,7 +546,19 @@ static void pq_ring_push(pq_rec *r) {
     s_count++;
 }
 
+/* Rejected-pointer denominators from the three heap-bounded predicates
+ * (memory_android.c pool_ok, kernel32_android.c slot_is_pool,
+ * pool_guard_android.c's free guard). Each returns the total rejects at its
+ * branch and writes the subset whose pointer landed in 0x60000000..0xE0000000,
+ * the band inside the 4 GiB reservation that is PROT_NONE: if that band is
+ * reached at all, these denominators are the only place a run says so.
+ * Declared locally because host_android.h is comment-only in this commit. */
+extern uint32_t ka_pool_ok_rejects(uint32_t *band);
+extern uint32_t ka_slot_rejects(uint32_t *band);
+extern uint32_t ka_pool_guard_rejects(uint32_t *band);
+
 static void pq_stats(void) {
+    uint32_t pok_n, pok_b = 0, slot_n, slot_b = 0, guard_n, guard_b = 0;
     ka_log("[poolq] stats frees=%u bit1=%u bit1_prev0=%u bit1_bad=%u "
            "live_tail=%u rec=%u merged=%u reuse=%u stale=%u ver_ok=%u "
            "ver_bad=%u double=%u ring=%u class=%u(a=%u b=%u b3=%u b4=%u "
@@ -557,6 +569,15 @@ static void pq_stats(void) {
            s_cls_b3, s_cls_b4, s_cls_other, s_wild_checks, s_wild_hits,
            s_segrec, s_segshad, s_segtrunc, s_segloc, s_segword,
            s_segbeyond, s_segclean);
+    /* Sequenced, not nested in one call: reading pok_b in the same argument
+     * list as ka_pool_ok_rejects(&pok_b) has unspecified evaluation order. */
+    pok_n = ka_pool_ok_rejects(&pok_b);
+    slot_n = ka_slot_rejects(&slot_b);
+    guard_n = ka_pool_guard_rejects(&guard_b);
+    ka_log("[poolq] rejects pool_ok=%u/%u slot=%u/%u guard=%u/%u "
+           "(band/total; band=PROT_NONE 0x60000000-0xE0000000 less the "
+           "0xC0000000 stack window)",
+           pok_n, pok_b, slot_n, slot_b, guard_n, guard_b);
 }
 
 /* ---- post-lock classifier (Q2) ----------------------------------------- */

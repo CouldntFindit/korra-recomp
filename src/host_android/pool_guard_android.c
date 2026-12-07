@@ -41,6 +41,31 @@ static int      s_inject;     /* debug.korra.poolinject=<seq>, -1 off */
 static uint32_t s_seq;        /* every pool free, 1-based */
 static uint32_t s_hits;
 
+/* Rejected-pointer denominators (2026-12-08). The guard refuses a block
+ * outside the committed heap before either header read; the subset in
+ * 0x60000000..0xE0000000 (inside the 4 GiB reservation, PROT_NONE) is counted
+ * separately so a run states whether that band is reached. Saturating, and the
+ * rejected value is never dereferenced. The guest stack window
+ * (0xC0000000..0xD0000000) is RW inside that same range, so it is excluded
+ * from the band counter and only counted in the total. Reached only when
+ * debug.korra.poolguard (or poolinject) is on: with both off the function
+ * returns at the cached-flag test above, so these counters stay 0 by
+ * construction. */
+#define KA_STACK_LO 0xC0000000u
+#define KA_STACK_HI 0xD0000000u
+static uint32_t s_rej, s_rej_band;
+static void guard_reject(uint32_t va) {
+    if (s_rej != 0xFFFFFFFFu) s_rej++;
+    if (va >= ka_heap_commit_end() && va < KA_HEAP_END &&
+        !(va >= KA_STACK_LO && va < KA_STACK_HI) &&
+        s_rej_band != 0xFFFFFFFFu)
+        s_rej_band++;
+}
+uint32_t ka_pool_guard_rejects(uint32_t *band) {
+    if (band) *band = s_rej_band;
+    return s_rej;
+}
+
 /* The free's previous-chunk link is a chunk address: 4-aligned, inside the
  * heap, and below the chunk it is linked from. Never dereferenced here. */
 static int plausible_prev(uint32_t block, uint32_t p) {
@@ -81,7 +106,10 @@ void ka_pool_guard_free(uint32_t pool_index, uint32_t block) {
     /* Both reads below are unguarded MEM32, so the bound has to be the
      * committed heap end: a block in 0x60000000..0xE0000000 is inside the 4 GiB
      * reservation but PROT_NONE and would fault in the guard itself. */
-    if (block < KA_HEAP_BASE + 8u || block >= ka_heap_commit_end()) return;
+    if (block < KA_HEAP_BASE + 8u || block >= ka_heap_commit_end()) {
+        guard_reject(block);
+        return;
+    }
     prev = MEM32(block - 8);
     size = MEM32(block - 4);
     if ((size & 2u) && !plausible_prev(block, prev) && s_guard) {

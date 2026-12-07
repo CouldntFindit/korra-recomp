@@ -88,6 +88,28 @@ static uint32_t sem_note(uint32_t tok, uint32_t init, uint32_t max) {
     return tok;
 }
 
+/* Rejected-pointer denominators (2026-12-08). slot_is_pool() refuses a block
+ * or a manager outside the committed heap before any dereference; the subset
+ * in 0x60000000..0xE0000000 (inside the 4 GiB reservation, PROT_NONE) is
+ * counted separately so a run states whether that band is reached. Saturating;
+ * the rejected value is a scalar here, never dereferenced. The guest stack
+ * window (0xC0000000..0xD0000000) is RW inside that same range, so it is
+ * excluded from the band counter and only counted in the total. */
+#define KA_STACK_LO 0xC0000000u
+#define KA_STACK_HI 0xD0000000u
+static uint32_t s_slot_rej, s_slot_band;
+static void slot_reject(uint32_t va) {
+    if (s_slot_rej != 0xFFFFFFFFu) s_slot_rej++;
+    if (va >= ka_heap_commit_end() && va < KA_HEAP_END &&
+        !(va >= KA_STACK_LO && va < KA_STACK_HI) &&
+        s_slot_band != 0xFFFFFFFFu)
+        s_slot_band++;
+}
+uint32_t ka_slot_rejects(uint32_t *band) {
+    if (band) *band = s_slot_band;
+    return s_slot_rej;
+}
+
 /* The worker block, read at wake. `mgr` is the pool object at [0] and its byte
  * at +8 carries the shutdown bits sub_007414E0 tests. A block that names a real
  * heap manager is a pool slot; every other block that happens to sit in the heap
@@ -98,9 +120,14 @@ static int slot_is_pool(uint32_t param) {
     /* Read below is unguarded MEM32, so both the block and the manager it names
      * must sit in the *committed* heap: 0x60000000..0xE0000000 is inside the
      * 4 GiB reservation but PROT_NONE, and this runs on every successful wait. */
-    if (param < KA_HEAP_BASE || param >= ka_heap_commit_end()) return 0;
+    if (param < KA_HEAP_BASE || param >= ka_heap_commit_end()) {
+        slot_reject(param);
+        return 0;
+    }
     mgr = MEM32(param);
-    return mgr >= KA_HEAP_BASE && mgr < ka_heap_commit_end();
+    if (mgr >= KA_HEAP_BASE && mgr < ka_heap_commit_end()) return 1;
+    slot_reject(mgr);
+    return 0;
 }
 static void slot_dump(uint32_t h, uint32_t param) {
     uint32_t mgr = MEM32(param), flags = 0;

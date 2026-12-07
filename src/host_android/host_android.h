@@ -81,7 +81,17 @@ void      ka_heap_stats(uint32_t *hi, uint32_t *free_blocks, uint32_t *free_byte
 /* First guest VA past the heap range mprotect'ed RW at init. KA_HEAP_END is
  * the top of the 3 GiB reservation, most of which is still PROT_NONE, so every
  * predicate that guards a *dereference* must bound with this, not KA_HEAP_END:
- * a read in 0x60000000..0xE0000000 faults inside the host shim. */
+ * a read in 0x60000000..0xE0000000 faults inside the host shim.
+ *
+ * 2026-12-08: the three predicates that enforce this bound (memory_android.c
+ * pool_ok, kernel32_android.c slot_is_pool, pool_guard_android.c's free guard)
+ * each keep a saturating reject counter plus the subset of rejects whose
+ * pointer fell in that 0x60000000..0xE0000000 band, so a run can state whether
+ * the band is reached instead of inferring it. They are read through
+ * ka_pool_ok_rejects() / ka_slot_rejects() / ka_pool_guard_rejects() and
+ * printed on the [poolq] `rejects` stat line; those accessors are declared at
+ * their single call site (pool_quarantine_android.c), not here, so the
+ * predicate files stay the only owners of the storage. */
 uint32_t  ka_heap_commit_end(void);
 void      ka_stack_stats(uint32_t *hi, uint32_t *end, uint32_t *free_blocks,
                          uint32_t *free_bytes);
