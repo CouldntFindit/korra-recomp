@@ -95,13 +95,16 @@ static uint32_t sem_note(uint32_t tok, uint32_t init, uint32_t max) {
  * exactly that: 0x34627140 + 0x1400*n, with 0x1000 at +0). */
 static int slot_is_pool(uint32_t param) {
     uint32_t mgr;
-    if (param < KA_HEAP_BASE || param >= KA_HEAP_END) return 0;
+    /* Read below is unguarded MEM32, so both the block and the manager it names
+     * must sit in the *committed* heap: 0x60000000..0xE0000000 is inside the
+     * 4 GiB reservation but PROT_NONE, and this runs on every successful wait. */
+    if (param < KA_HEAP_BASE || param >= ka_heap_commit_end()) return 0;
     mgr = MEM32(param);
-    return mgr >= KA_HEAP_BASE && mgr < KA_HEAP_END;
+    return mgr >= KA_HEAP_BASE && mgr < ka_heap_commit_end();
 }
 static void slot_dump(uint32_t h, uint32_t param) {
     uint32_t mgr = MEM32(param), flags = 0;
-    if (mgr >= KA_HEAP_BASE && mgr < KA_HEAP_END) flags = MEM8(mgr + 8);
+    if (mgr >= KA_HEAP_BASE && mgr < ka_heap_commit_end()) flags = MEM8(mgr + 8);
     ka_log("slot: h=%08X param=%08X cap=%u post=%08X done=%08X fn=%08X arg=%08X"
            " w18=%08X w1c=%08X mgr=%08X mgrflags=%02X",
            h, param, MEM32(param + 4), MEM32(param + 8), MEM32(param + 0xc),

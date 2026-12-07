@@ -281,7 +281,13 @@ uint32_t ka_heap_commit_end(void) { return g_heap_end; }
  * request, and the delta names the refusal branch. */
 static int pool_ok(uint32_t va) {
     if (va & 3u) return 0;
-    if (va >= KA_HEAP_BASE && va < KA_HEAP_END) return 1;
+    /* Both pool_u32() below and every list walk in pool_dump_obj() read through
+     * this test, so it must end where the pages are actually readable: the
+     * committed heap (0x20000000..0x60000000), not KA_HEAP_END. A stale or
+     * corrupt link in 0x60000000..0xE0000000 is inside the 4 GiB reservation
+     * but PROT_NONE, and dereferencing it would fault inside the dump instead
+     * of being reported as "not a pool". */
+    if (va >= KA_HEAP_BASE && va < ka_heap_commit_end()) return 1;
     if (va >= KA_IMAGE_BASE && va < 0x01000000u) return 1;
     return 0;
 }

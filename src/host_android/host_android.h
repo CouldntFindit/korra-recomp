@@ -79,7 +79,9 @@ void      ka_stack_release(uint32_t lo, uint32_t size);
  * region's bump pointer, end, free list and free bytes. */
 void      ka_heap_stats(uint32_t *hi, uint32_t *free_blocks, uint32_t *free_bytes);
 /* First guest VA past the heap range mprotect'ed RW at init. KA_HEAP_END is
- * the top of the 3 GiB reservation, most of which is still PROT_NONE. */
+ * the top of the 3 GiB reservation, most of which is still PROT_NONE, so every
+ * predicate that guards a *dereference* must bound with this, not KA_HEAP_END:
+ * a read in 0x60000000..0xE0000000 faults inside the host shim. */
 uint32_t  ka_heap_commit_end(void);
 void      ka_stack_stats(uint32_t *hi, uint32_t *end, uint32_t *free_blocks,
                          uint32_t *free_bytes);

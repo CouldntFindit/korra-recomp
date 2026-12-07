@@ -70,7 +70,7 @@ void ka_pool_guard_free(uint32_t pool_index, uint32_t block) {
 
     s_seq++;
     if (s_inject > 0 && (int)s_seq == s_inject) {
-        if (block >= KA_HEAP_BASE + 8u && block < KA_HEAP_END) {
+        if (block >= KA_HEAP_BASE + 8u && block < ka_heap_commit_end()) {
             MEM32(block - 8) = 0;
             MEM32(block - 4) |= 2u;
             ka_log("[poolguard] INJECT blk=%08X seq=%u (hdr now 0/%08X)",
@@ -78,7 +78,10 @@ void ka_pool_guard_free(uint32_t pool_index, uint32_t block) {
         }
     }
 
-    if (block < KA_HEAP_BASE + 8u || block >= KA_HEAP_END) return;
+    /* Both reads below are unguarded MEM32, so the bound has to be the
+     * committed heap end: a block in 0x60000000..0xE0000000 is inside the 4 GiB
+     * reservation but PROT_NONE and would fault in the guard itself. */
+    if (block < KA_HEAP_BASE + 8u || block >= ka_heap_commit_end()) return;
     prev = MEM32(block - 8);
     size = MEM32(block - 4);
     if ((size & 2u) && !plausible_prev(block, prev) && s_guard) {
