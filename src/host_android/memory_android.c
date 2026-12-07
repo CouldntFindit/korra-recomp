@@ -125,17 +125,22 @@ uint32_t ka_guest_alloc(uint32_t size, uint32_t align) {
     size = (size + 15u) & ~15u;
 
     /* First fit. Blocks are freed into a singly linked list; adjacent blocks
-     * are not coalesced (guest churn is small compared with 1 GiB). */
+     * are not coalesced (guest churn is small compared with 1 GiB).
+     *
+     * The header must sit immediately before the payload: ka_guest_free()
+     * recovers it as va - sizeof(blk). A freed block is therefore reusable only
+     * when its payload is already aligned for this request; padding the start
+     * would leave the header with no pointer back to it. */
     blk **pp = &g_free_list;
     while (*pp) {
         blk *b = *pp;
-        if (b->size >= size) {
+        uint32_t bva = (uint32_t)((uint8_t *)b - g_win);
+        uint32_t va = (bva + (uint32_t)sizeof(blk) + align - 1u) & ~(align - 1u);
+        if (b->size >= size && va == bva + (uint32_t)sizeof(blk)) {
             *pp = b->next;
             b->magic = 0;
             g_free_blocks--;
             g_free_bytes -= b->size;
-            uint32_t va = (uint32_t)((uint8_t *)b - g_win) + (uint32_t)sizeof(blk);
-            va = (va + align - 1u) & ~(align - 1u);
             if (size >= (4u << 20) && g_big_logs < 60) {
                 g_big_logs++;
                 ka_log("alloc: size=%u -> %08X (freed block)", size, va);
@@ -149,17 +154,20 @@ uint32_t ka_guest_alloc(uint32_t size, uint32_t align) {
         ka_log("guest heap exhausted (want %u bytes at 0x%08X)", size, g_heap_hi);
         return 0;
     }
-    blk *b = (blk *)(g_win + g_heap_hi);
-    g_heap_hi += need;
-    b->size = size;
-    b->magic = 0;
-    uint32_t va2 = (uint32_t)((uint8_t *)b - g_win) + (uint32_t)sizeof(blk);
-    va2 = (va2 + align - 1u) & ~(align - 1u);
-    if (size >= (4u << 20) && g_big_logs < 60) {
-        g_big_logs++;
-        ka_log("alloc: size=%u -> %08X (bump, hi=%08X)", size, va2, g_heap_hi);
+    {
+        uint32_t base = g_heap_hi;
+        uint32_t va2 = (base + (uint32_t)sizeof(blk) + align - 1u) & ~(align - 1u);
+        blk *b = (blk *)(g_win + va2 - sizeof(blk));
+        b->size = size;
+        b->magic = 0;
+        b->next = NULL;
+        g_heap_hi = va2 + size;
+        if (size >= (4u << 20) && g_big_logs < 60) {
+            g_big_logs++;
+            ka_log("alloc: size=%u -> %08X (bump, hi=%08X)", size, va2, g_heap_hi);
+        }
+        return va2;
     }
-    return va2;
 }
 
 void ka_guest_free(uint32_t va) {
