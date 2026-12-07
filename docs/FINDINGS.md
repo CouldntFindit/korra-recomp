@@ -8132,3 +8132,84 @@ Budget it as its own ticket: 1 build + validation control + scoped batch.
   removal / `KORRA_PERCPU`; relift; reserved base; `cmpxchg8b` runtime
   alignment; D3D9 load-share; pool-counter field; SAF install; per-zone
   touch; HOME->resume on this build; Windows game runs (0); M3/M4/M5.
+
+## 2026-12-08 (pool-shadow fix session) - three instrument defects proven and fixed, built one at a time; NO device run (phone absent), so c0 and the writer watch are still open
+
+Session scope: owner's STEP 0-1 (make the writer hunt trustworthy, then
+name the writer PC). HEAD `fbb5697` verified by subject ("docs: status -
+offset-naming PARTIAL, phoneless offline next, (b) queued"), tree clean,
+`main...origin/main` 0/0; `stage1-poolprobe` (`5455ad8`) read-only, never
+merged. Ticket HELD, guard OFF, queue OUT, no relift, no
+pcrecomp/DXVK/renderer change. `adb devices` returned an empty list at the
+start and after `kill-server`/`start-server`; Windows had no Samsung USB
+device at all (only a Bluetooth `SAMSUNGDEVICE` entry), so the phone was
+not on USB for this session. No c0 control, no watch batch, no writer PC.
+
+### Step 0 - the three PROVEN defects re-read on current source
+
+1. Ring off-by-one (`pool_quarantine_android.c`): `s_seq` starts at 0 and
+   the first recorded free is `++s_seq == 1`, so the record went to
+   `s_ring[1]` while `s_head_seq == 0`; at full ring the eviction
+   verified `s_ring[0]` (zero-initialised) and overwrote the slot of the
+   true oldest, which was never judged. `seq` also skips values when a
+   merged/dropped free consumes one, so `seq % PQ_RING` could land on a
+   live record. Fix: slot by push ordinal `s_pos`; at full ring
+   `s_pos % PQ_RING` is exactly the oldest slot, verified then
+   overwritten; dump/tail iteration starts at `s_pos - n`.
+2. Readable-but-unmapped (`pq_readable`): vouched
+   `KA_HEAP_BASE..KA_HEAP_END` = `0x20000000..0xE0000000`, but
+   `ka_mem_init` commits only `HEAP_SIZE` = `0x40000000` from
+   `0x20000000`, i.e. `0x20000000..0x60000000`; a probe read in
+   `0x60000000..0xE0000000` is inside the reservation but PROT_NONE, a
+   SIGSEGV. Fix: `ka_heap_commit_end()` (declared in `host_android.h`,
+   returns `g_heap_end`) and test `end <= ka_heap_commit_end()`.
+3. Host heap align/free mismatch (`memory_android.c`): the alloc returned
+   `align_up(b + 16)` but `ka_guest_free`/`ka_guest_size` recover
+   `b = va - 16`; with align > 16 the two disagree by the padding (the
+   64 KiB path), so the free read/wrote a header outside the allocation.
+   Fix: header immediately before the aligned payload on the bump path
+   and on reuse; a freed block is reused only when
+   `align_up(b + 16, align) == b + 16`.
+
+### Commits (one fix per commit, each built alone, selftest + guard, pushed)
+
+| commit | fix | build | selftest | guard |
+|---|---|---|---|---|
+| `082c4f9` | ring by push ordinal | OK 30 s | 60/60 | clean |
+| `390fd31` | `ka_heap_commit_end()` bound | OK 27 s | 60/60 | clean |
+| `e779710` | header-before-payload | OK 26 s | 60/60 | clean |
+
+Build recipe: `gradlew --no-daemon -PkorraLinkGuest=ON -PkorraWithDxvk=ON
+-PkorraDxvkSource=<workspace>\recomp-work\reference\dxvk-native
+:app:assembleDebug` (the prepared DXVK tree is under `recomp-work`, not
+the workspace root; the first configure failed on the wrong path, no
+run). Artifact check on the unstripped `libkorra.so`: `ka_heap_commit_end`
+is present (`0xaafb96c`); `ka_guest_alloc` stores `size`/`magic` at
+`payload-16` and `next` at `payload-8`, and the reuse path compares the
+aligned payload with `b+16` before taking the block - the emitted code
+matches fix 3.
+
+### Not run / not verified (explicit)
+
+- **STEP 2 c0 control not run**: no `poolq=1 perf=1 fps=30` line, no
+  0 VICTIM/0 OFFSET denominator, no HUD window, no save/audio check on
+  this build. The three fixes are compile- and artifact-verified only.
+- **STEP 3 watch not built or committed.** The prescribed mprotect
+  mechanism has a page-granularity hazard here: the heap pages are
+  16 KiB and hold ~250 small chunks, so a neighbour free/alloc writes
+  inside a watched page and its SIGSEGV would release the page (and the
+  watch) before the post-free writer is seen. Two ways to keep the watch
+  alive, both unbuilt and unvalidated: single-step re-arm
+  (PSTATE.SS + SIGTRAP: unprotect, execute the faulting store, re-protect)
+  or a `perf_event` hardware write breakpoint on `[block+8]` if the
+  device permits it. Do not ship the bare page-watch and call it
+  trustworthy; validate on c0 first.
+- No writer PC, no seq/blk/off line, no confirmation run, no
+  `files/perf.txt`/exit-info evidence for this build. The 2026-12-04
+  victims (pool 3, off 8, seq 13172/6151) remain the only named offsets;
+  the writer is still unnamed.
+
+Budget: 0 device runs (cap 8), 3 Android builds (cap 4), 4 commits
+(cap 5, this record included), 0 Windows game runs. Phone never appeared
+on USB; this session stopped instead of building an unvalidated signal
+instrument.
