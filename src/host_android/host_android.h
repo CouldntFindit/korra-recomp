@@ -59,7 +59,12 @@ void      ka_pool_guard_free(uint32_t pool_index, uint32_t block);
  *   debug.korra.poolwild=1  read-only implausible-block watch at the free
  *                           entry (poolq/classifier independent): one
  *                           [poolwild] line per wild (pool index, block) with
- *                           the caller, the from= chain and the tid. */
+ *                           the caller, the from= chain and the tid.
+ *   debug.korra.poolwatch=1 perf HW write breakpoint on [block+8] of every
+ *                           matching pool-3 free (0x221E0000..0x22200000, sizes
+ *                           24/28/32/44/64), one slot on every thread; the
+ *                           sampled ip/tid name the writer ([pw] HIT line).
+ *                           Independent of poolq. No mprotect, no guest write. */
 void      ka_pool_q_free_entry(uint32_t pool_index, uint32_t block);
 void      ka_pool_q_free_done(void);          /* at the free's LeaveCS */
 void      ka_pool_q_alloc(uint32_t block);    /* at sub_00829000's LeaveCS */

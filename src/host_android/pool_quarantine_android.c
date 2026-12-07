@@ -74,14 +74,33 @@
  * fire this watch - that shape is the quarantine's checksum, not this line.
  */
 #define _GNU_SOURCE
+/* <time.h> first: <sys/mman.h> pulls <sys/time.h> -> <linux/time.h>, which
+ * #defines CLOCK_MONOTONIC and breaks time.h's own prototype if time.h comes
+ * after it. */
+#include <time.h>
+#include <dlfcn.h>
+#include <pthread.h>
+#include <signal.h>
 #include <stdarg.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
 #include <sys/system_properties.h>
+#include <time.h>
+#include <ucontext.h>
 #include <unistd.h>
 
 #include "host_android.h"
+
+/* Not exposed by bionic's <sys/syscall.h> under NDK r28. */
+#ifndef __NR_futex
+#define __NR_futex 98
+#endif
+/* The two futex ops this file uses; <linux/futex.h> cannot be included (it
+ * defines CLOCK_MONOTONIC as a macro and breaks <time.h>). */
+#define PW_FUTEX_WAIT 0
+#define PW_FUTEX_WAKE 1
 
 #define PQ_FREE_FUNC   0x00828D80u
 #define PQ_ALLOC_FUNC  0x00829000u
@@ -161,6 +180,7 @@ static uint32_t s_count;      /* records in the ring */
 static uint32_t s_aseq;
 
 static int s_on = -1;         /* debug.korra.poolq, default 0 */
+static int s_pw = -1;         /* debug.korra.poolwatch, default 0 */
 static int s_cls = -1;        /* debug.korra.poolclass, default 0 */
 static int s_wild = -1;       /* debug.korra.poolwild, default 0 */
 static uint32_t s_cls_sample; /* debug.korra.poolclass.sample, 0 = suspect only */
@@ -557,6 +577,8 @@ extern uint32_t ka_pool_ok_rejects(uint32_t *band);
 extern uint32_t ka_slot_rejects(uint32_t *band);
 extern uint32_t ka_pool_guard_rejects(uint32_t *band);
 
+static void pw_stats_line(char *buf, size_t cap);
+
 static void pq_stats(void) {
     uint32_t pok_n, pok_b = 0, slot_n, slot_b = 0, guard_n, guard_b = 0;
     ka_log("[poolq] stats frees=%u bit1=%u bit1_prev0=%u bit1_bad=%u "
@@ -578,6 +600,11 @@ static void pq_stats(void) {
            "(band/total; band=PROT_NONE 0x60000000-0xE0000000 less the "
            "0xC0000000 stack window)",
            pok_n, pok_b, slot_n, slot_b, guard_n, guard_b);
+    if (s_pw == 1) {
+        char pwbuf[256];
+        pw_stats_line(pwbuf, sizeof pwbuf);
+        ka_log("%s", pwbuf);
+    }
 }
 
 /* ---- post-lock classifier (Q2) ----------------------------------------- */
@@ -824,6 +851,406 @@ static void pq_wild_check(const pq_ctx *c, uint32_t hp, uint32_t hs) {
     }
 }
 
+/* ---- page watch: the writer PC (mprotect + fast re-protect) ------------- */
+/* Two mechanisms were measured on the S24 on 2026-12-08 before this one:
+ *   - the prescribed single-step re-arm is NOT available: a SIGSEGV handler
+ *     that sets PSTATE.SS (bit 21) in the signal context never gets SIGTRAP -
+ *     the store retires (segv=1 trap=0, with and without PSTATE.SSBS cleared);
+ *   - perf_event HW write breakpoints work for a shell process (sigtrap
+ *     unsupported: EINVAL; SIGIO ring samples + MODIFY_ATTRIBUTES do work) but
+ *     NOT for this app: every perf_event_open on every thread of the app fails
+ *     (one production run: arms=718, thr=0, openfail=63 per arm), while the
+ *     same binary opened the event under the shell domain. SELinux, not the
+ *     kernel knob (perf_event_paranoid=-1).
+ * So the watch is the page mechanism the task prescribed, with the re-arm that
+ * is actually available: unprotect on the fault, and a spinner thread that
+ * re-protects after a short grace window (the store retires in nanoseconds, so
+ * 20 us is ample). No single-step, no perf, no guest write, no block withheld.
+ *
+ * Shape: at the free's LeaveCS (same hook as the quarantine) a pool-3 free in
+ * 0x221E0000..0x22200000 with size in {24,28,32,44,64} that left the block the
+ * head of a free chunk becomes a watch record; its page is mprotected RO. A
+ * store into [block, block+16) faults; the handler runs on the writing thread
+ * (so tid and pc are exact), logs [pw] HIT with the instruction, the old word,
+ * the guest function and the block's state, unprotects and lets the store
+ * retire; the spinner re-protects and logs [pw] NEW with the landed value.
+ * A store anywhere else on a watched page (a neighbour chunk: ~62 small chunks
+ * per 4 KiB page here) is counted and stepped over the same way; the grace
+ * window is the only path by which a write can be missed, and `winmax` says how
+ * long it ran. The watch is dropped when the block is allocated or freed again.
+ * Eight records, one mechanism, `debug.korra.poolwatch=1`. */
+#define PW_LO          0x221E0000u
+#define PW_HI          0x22200000u
+#define PW_RECS        8u
+#define PW_PAGES       32u
+#define PW_LOG_CAP     64u
+#define PW_OFF         8u
+#define PW_GRACE_NS    20000ull
+
+typedef struct {
+    uint32_t seq, blk, size, old, ftid, fret, hit;
+} pw_rec;
+
+typedef struct {
+    uint32_t base;      /* guest page base */
+    uint32_t refs;      /* live watch records on this page */
+    uint32_t ro;        /* currently PROT_READ */
+    uint32_t pend;      /* unprotect outstanding */
+    uint32_t hitrec;    /* record index + 1 whose NEW line is owed */
+    uint32_t faults;
+} pw_page;
+
+static pw_rec   s_pwr[PW_RECS];
+static pw_page  s_pwp[PW_PAGES];
+static uint32_t s_pw_npages;
+static uint32_t s_pw_seq, s_pw_arms, s_pw_hits, s_pw_logged, s_pw_neigh;
+static uint32_t s_pw_dis_alloc, s_pw_dis_refree, s_pw_pend_n, s_pw_wins, s_pw_winmax;
+static uint32_t s_pw_allocw, s_pw_hitrep, s_pw_post;
+static uint32_t s_pw_pgsize;
+static uintptr_t s_pw_base;
+static int      s_pw_ready;
+static int      s_pw_lock;
+static int      s_pw_thread;
+static struct sigaction s_pw_prev_segv;
+static volatile int32_t s_pw_futex;
+
+static void pw_read_props(void);
+static __thread uint32_t t_pw_blk, t_pw_idx;   /* watch-only free context */
+
+static uint64_t pw_ns(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
+}
+
+static int pw_on(void) {
+    if (s_pw < 0) pw_read_props();
+    return s_pw;
+}
+
+static void pw_lock(void) { while (__atomic_exchange_n(&s_pw_lock, 1, __ATOMIC_ACQUIRE)) ; }
+static void pw_unlock(void) { __atomic_store_n(&s_pw_lock, 0, __ATOMIC_RELEASE); }
+
+static void pw_wake(void) {
+    __atomic_store_n(&s_pw_futex, 1, __ATOMIC_RELEASE);
+    syscall(__NR_futex, &s_pw_futex, PW_FUTEX_WAKE, 1, NULL, NULL, 0);
+}
+
+static pw_page *pw_page_find(uint32_t base, int create) {
+    uint32_t i;
+    for (i = 0; i < s_pw_npages; i++)
+        if (s_pwp[i].base == base) return &s_pwp[i];
+    if (!create || s_pw_npages >= PW_PAGES) return NULL;
+    memset(&s_pwp[s_pw_npages], 0, sizeof s_pwp[0]);
+    s_pwp[s_pw_npages].base = base;
+    return &s_pwp[s_pw_npages++];
+}
+
+static uint32_t pw_page_refs(uint32_t base) {
+    uint32_t i, n = 0;
+    for (i = 0; i < PW_RECS; i++)
+        if (s_pwr[i].seq && (s_pwr[i].blk & ~(s_pw_pgsize - 1u)) == base) n++;
+    return n;
+}
+
+static void pw_page_ro(pw_page *p, int ro) {
+    void *a = (void *)ADDR(p->base);
+    mprotect(a, s_pw_pgsize, ro ? PROT_READ : (PROT_READ | PROT_WRITE));
+    __atomic_store_n(&p->ro, (uint32_t)ro, __ATOMIC_RELEASE);
+}
+
+/* The re-protect spinner: the faulting instruction retries as soon as the
+ * handler returns, so a 20 us grace window has to be waited out before the page
+ * is RO again. Logs the landed value for a hit (the store has retired). */
+static void *pw_spinner(void *arg) {
+    (void)arg;
+    for (;;) {
+        while (__atomic_load_n(&s_pw_pend_n, __ATOMIC_ACQUIRE) == 0u) {
+            __atomic_store_n(&s_pw_futex, 0, __ATOMIC_RELEASE);
+            if (__atomic_load_n(&s_pw_pend_n, __ATOMIC_ACQUIRE) == 0u)
+                syscall(__NR_futex, &s_pw_futex, PW_FUTEX_WAIT, 0, NULL, NULL, 0);
+        }
+        {
+            uint64_t t0 = pw_ns();
+            uint32_t i;
+            while (pw_ns() - t0 < PW_GRACE_NS) { }
+            i = (uint32_t)((pw_ns() - t0) / 1000u);
+            if (i > s_pw_winmax) s_pw_winmax = i;
+            s_pw_wins++;
+        }
+        pw_lock();
+        {
+            uint32_t i;
+            for (i = 0; i < s_pw_npages; i++) {
+                pw_page *p = &s_pwp[i];
+                if (!__atomic_exchange_n(&p->pend, 0, __ATOMIC_ACQ_REL)) continue;
+                if (p->hitrec) {
+                    uint32_t ri = p->hitrec - 1u;
+                    if (ri < PW_RECS && s_pwr[ri].seq && s_pw_logged < PW_LOG_CAP) {
+                        s_pw_logged++;
+                        pq_line("[pw] NEW seq=%u blk=%08X live=%08X size=%08X "
+                                "free=%u tid=%u\n", s_pwr[ri].seq, s_pwr[ri].blk,
+                                MEM32(s_pwr[ri].blk + PW_OFF),
+                                MEM32(s_pwr[ri].blk - 4u),
+                                MEM32(s_pwr[ri].blk - 4u) & 1u, ka_guest_tid());
+                    }
+                    p->hitrec = 0;
+                }
+                p->refs = pw_page_refs(p->base);
+                if (p->refs && !p->ro) pw_page_ro(p, 1);
+                __atomic_sub_fetch(&s_pw_pend_n, 1, __ATOMIC_ACQ_REL);
+            }
+        }
+        pw_unlock();
+    }
+    return NULL;
+}
+
+/* Is the record's chunk still a standalone free chunk of the same size? Only
+ * then is a store at [block+8] a post-free write; a store into an allocated
+ * (or split) chunk is the engine's legal use and must not be reported. */
+static int pw_still_free(uint32_t blk, uint32_t size) {
+    uint32_t hs, next;
+    if (!pq_readable(blk - 4u, 8u)) return 0;
+    hs = MEM32(blk - 4u);
+    if (!(hs & 1u) || (hs & ~3u) != size) return 0;
+    next = (blk - 8u) + 4u + size;
+    if (pq_readable(next, 4u) && MEM32(next) != blk - 8u) return 0;
+    return 1;
+}
+
+/* SIGSEGV: a write into a page this watch made RO. Runs on the writing thread,
+ * so si_addr, pc and tid are the store's own. Read-only on guest memory.
+ *
+ * Membership of the page table, not the `ro` flag, decides whether this is our
+ * fault: a second thread can fault on the same page while the first handler is
+ * still unprotecting it (ro already 0), and classifying that as a real crash
+ * killed the 2026-12-08 w2 run at the Continue load. A watched block's fd/bk
+ * (bytes 0..7) are the allocator's own while the chunk is free, so only a store
+ * into [block+8, block+12) is a writer hit; 0..7 is counted as allocw. */
+static void pw_segv(int sig, siginfo_t *si, void *uc) {
+    if (s_pw == 1 && si && si->si_code == SEGV_ACCERR) {
+        uintptr_t host = (uintptr_t)si->si_addr;
+        uint32_t va = (uint32_t)(host - (uintptr_t)g_mem_base);
+        uint32_t base = va & ~(s_pw_pgsize - 1u);
+        pw_page *p = pw_page_find(base, 0);
+        if (p) {
+            uint32_t i, ri = PW_RECS;
+            int cls = 0;              /* 0 other, 1 fd/bk, 2 hit word */
+            ucontext_t *u = (ucontext_t *)uc;
+            uint64_t fpc = u ? (uint64_t)u->uc_mcontext.pc : 0ull;
+            uint32_t tid = ka_guest_tid();
+            p->faults++;
+            for (i = 0; i < PW_RECS; i++) {
+                uint32_t b = s_pwr[i].blk;
+                if (!s_pwr[i].seq || va < b || va >= b + 16u) continue;
+                if (va >= b + PW_OFF && va < b + PW_OFF + 4u) { ri = i; cls = 2; }
+                else cls = 1;
+                break;
+            }
+            if (cls == 2 && !s_pwr[ri].hit) {
+                pw_rec *r = &s_pwr[ri];
+                if (!pw_still_free(r->blk, r->size)) {
+                    /* Allocated or coalesced since the free: legal writes. */
+                    r->hit = 2;
+                    s_pw_post++;
+                    if (s_pw_post <= 4u && s_pw_logged < PW_LOG_CAP) {
+                        s_pw_logged++;
+                        pq_line("[pw] POST seq=%u blk=%08X sz=%u addr=%u "
+                                "sizew=%08X pc=%08lX offmod=%08lX func=%08X "
+                                "tid=%u ftid=%u\n", r->seq, r->blk, r->size,
+                                (unsigned)va, MEM32(r->blk - 4u),
+                                (unsigned long)fpc,
+                                (unsigned long)(s_pw_base && fpc >= s_pw_base
+                                                    ? fpc - s_pw_base : 0),
+                                g_cur_func, tid, r->ftid);
+                    }
+                } else {
+                    uint32_t hs = MEM32(r->blk - 4u);
+                    r->hit = 1;
+                    s_pw_hits++;
+                    if (s_pw_logged < PW_LOG_CAP) {
+                        s_pw_logged++;
+                        pq_line("[pw] HIT seq=%u blk=%08X sz=%u off=%u addr=%u "
+                                "old=%08X pc=%08lX offmod=%08lX func=%08X tid=%u "
+                                "ftid=%u fret=%08X free=%u sizew=%08X w0=%08X "
+                                "w4=%08X w12=%08X page=%08X\n",
+                                r->seq, r->blk, r->size, (unsigned)(va - r->blk),
+                                (unsigned)va, MEM32(r->blk + PW_OFF),
+                                (unsigned long)fpc,
+                                (unsigned long)(s_pw_base && fpc >= s_pw_base
+                                                    ? fpc - s_pw_base : 0),
+                                g_cur_func, tid, r->ftid, r->fret, hs & 1u, hs,
+                                MEM32(r->blk), MEM32(r->blk + 4u),
+                                MEM32(r->blk + 12u), base);
+                        p->hitrec = ri + 1u;
+                    }
+                }
+            } else if (cls == 2) {
+                s_pw_hitrep++;
+            } else if (cls == 1) {
+                s_pw_allocw++;
+            } else {
+                s_pw_neigh++;
+            }
+            __atomic_store_n(&p->ro, 0, __ATOMIC_RELEASE);
+            if (__atomic_exchange_n(&p->pend, 1, __ATOMIC_ACQ_REL) == 0u)
+                __atomic_add_fetch(&s_pw_pend_n, 1, __ATOMIC_ACQ_REL);
+            mprotect((void *)ADDR(base), s_pw_pgsize, PROT_READ | PROT_WRITE);
+            pw_wake();
+            return;
+        }
+    }
+    if (s_pw_prev_segv.sa_sigaction && s_pw_prev_segv.sa_sigaction != pw_segv)
+        s_pw_prev_segv.sa_sigaction(sig, si, uc);
+    else {
+        sigaction(sig, &s_pw_prev_segv, NULL);
+        raise(sig);
+    }
+}
+
+static void pw_install(void) {
+    struct sigaction sa, prev;
+    pthread_t th;
+    Dl_info di;
+    memset(&sa, 0, sizeof sa);
+    sa.sa_sigaction = pw_segv;
+    sa.sa_flags = SA_SIGINFO | SA_ONSTACK | SA_RESTART;
+    sigemptyset(&sa.sa_mask);
+    sigaction(SIGSEGV, &sa, &prev);
+    if (prev.sa_sigaction && prev.sa_sigaction != pw_segv) s_pw_prev_segv = prev;
+    s_pw_pgsize = (uint32_t)sysconf(_SC_PAGESIZE);
+    if (s_pw_pgsize < 4096u || (s_pw_pgsize & (s_pw_pgsize - 1u))) s_pw_pgsize = 4096u;
+    if (dladdr((void *)&pw_install, &di) && di.dli_fbase)
+        s_pw_base = (uintptr_t)di.dli_fbase;
+    if (!s_pw_thread) {
+        if (pthread_create(&th, NULL, pw_spinner, NULL) == 0) {
+            pthread_detach(th);
+            s_pw_thread = 1;
+        }
+    }
+    s_pw_ready = 1;
+}
+
+static void pw_read_props(void) {
+    char v[PROP_VALUE_MAX] = {0};
+    __system_property_get("debug.korra.poolwatch", v);
+    s_pw = (v[0] == '1') ? 1 : 0;
+    if (!s_pw_ready) pw_install();
+    ka_log("[pw] state watch=%d range=%08X-%08X sizes=24,28,32,44,64 page=%u "
+           "grace=%lluns recs=%u", s_pw, PW_LO, PW_HI, s_pw_pgsize,
+           (unsigned long long)PW_GRACE_NS, PW_RECS);
+}
+
+/* Remove a record and, if its page has no watch left, give the page back. */
+static void pw_revoke_locked(uint32_t blk, uint32_t why) {
+    uint32_t i;
+    for (i = 0; i < PW_RECS; i++) {
+        if (s_pwr[i].seq && s_pwr[i].blk == blk) {
+            uint32_t base = blk & ~(s_pw_pgsize - 1u);
+            pw_page *p = pw_page_find(base, 0);
+            s_pwr[i].seq = 0;
+            s_pwr[i].blk = 0;
+            if (why == 1u) s_pw_dis_alloc++;
+            else s_pw_dis_refree++;
+            if (p) {
+                p->refs = pw_page_refs(base);
+                if (!p->refs && p->ro) pw_page_ro(p, 0);
+            }
+            return;
+        }
+    }
+}
+
+static void pw_free_entry(uint32_t idx, uint32_t block) {
+    (void)idx;
+    if (!pw_on()) return;
+    pw_lock();
+    pw_revoke_locked(block, 2u);
+    pw_unlock();
+}
+
+static void pw_alloc(uint32_t block) {
+    if (s_pw != 1) return;
+    pw_lock();
+    pw_revoke_locked(block, 1u);
+    pw_unlock();
+}
+
+static void pw_free_done(uint32_t idx, uint32_t block) {
+    uint32_t hs, size, next, i, slot, base;
+    pw_page *p;
+    static const uint32_t sizes[5] = { 24u, 28u, 32u, 44u, 64u };
+    int match = 0;
+    if (!pw_on()) return;
+    if (idx != 3u || block < PW_LO || block >= PW_HI) return;
+    if (block & 3u || !pq_readable(block - 8u, 12u)) return;
+    hs = MEM32(block - 4u);
+    size = hs & ~3u;
+    for (i = 0; i < 5u; i++) if (size == sizes[i]) { match = 1; break; }
+    if (!match || !(hs & 1u)) return;
+    if (!pq_readable(block, size)) return;
+    next = (block - 8u) + 4u + size;
+    /* A backward coalesce absorbs the chunk into its predecessor: the block is
+     * not a standalone free chunk and its head word is allocator-owned. */
+    if (pq_readable(next, 4u) && MEM32(next) != block - 8u) return;
+    if (!s_pw_ready) return;
+
+    base = block & ~(s_pw_pgsize - 1u);
+    pw_lock();
+    p = pw_page_find(base, 1);
+    if (!p) { pw_unlock(); return; }
+    /* Replace a live record on the same block (it was freed again) or the
+     * oldest slot. */
+    slot = PW_RECS;
+    for (i = 0; i < PW_RECS; i++)
+        if (s_pwr[i].blk == block) { slot = i; break; }
+    if (slot == PW_RECS) {
+        for (i = 0; i < PW_RECS; i++) if (!s_pwr[i].seq) { slot = i; break; }
+    }
+    if (slot == PW_RECS) slot = s_pw_seq % PW_RECS;
+    if (s_pwr[slot].seq) {
+        uint32_t obase = s_pwr[slot].blk & ~(s_pw_pgsize - 1u);
+        s_pwr[slot].seq = 0;
+        s_pwr[slot].blk = 0;
+        if (obase != base) {
+            pw_page *op = pw_page_find(obase, 0);
+            if (op) {
+                op->refs = pw_page_refs(obase);
+                if (!op->refs && op->ro) pw_page_ro(op, 0);
+            }
+        }
+    }
+    memset(&s_pwr[slot], 0, sizeof s_pwr[slot]);
+    s_pwr[slot].seq = ++s_pw_seq;
+    s_pwr[slot].blk = block;
+    s_pwr[slot].size = size;
+    s_pwr[slot].old = MEM32(block + PW_OFF);
+    s_pwr[slot].ftid = ka_guest_tid();
+    s_pwr[slot].fret = pq_word(g_ebp + 4u);
+    s_pw_arms++;
+    p->refs = pw_page_refs(base);
+    if (!p->ro && !p->pend) pw_page_ro(p, 1);
+    pw_unlock();
+    if (s_pw_logged < 8u) {
+        s_pw_logged++;
+        pq_line("[pw] arm seq=%u blk=%08X sz=%u old=%08X ftid=%u fret=%08X "
+                "page=%08X refs=%u ro=%u\n", s_pwr[slot].seq, block, size,
+                s_pwr[slot].old, s_pwr[slot].ftid, s_pwr[slot].fret, base,
+                p->refs, p->ro);
+    }
+    (void)hs;
+}
+
+static void pw_stats_line(char *buf, size_t cap) {
+    snprintf(buf, cap, "[pw] stats watch=%d arms=%u hits=%u hitrep=%u post=%u "
+             "neigh=%u allocw=%u alloc=%u refree=%u pages=%u pend=%u "
+             "wins=%u winmax_us=%u logged=%u",
+             s_pw, s_pw_arms, s_pw_hits, s_pw_hitrep, s_pw_post, s_pw_neigh,
+             s_pw_allocw, s_pw_dis_alloc, s_pw_dis_refree, s_pw_npages,
+             s_pw_pend_n, s_pw_wins, s_pw_winmax, s_pw_logged);
+}
+
 /* Called from the free's EnterCriticalSection after the pool lock is held. */
 void ka_pool_classify_locked(void) {
     pq_classify("postlock");
@@ -835,7 +1262,13 @@ void ka_pool_classify_locked(void) {
 void ka_pool_q_free_entry(uint32_t idx, uint32_t block) {
     pq_ctx c;
     uint32_t hs, hp;
-    int qon = pq_on(), con = pq_cls(), wild = pq_wild();
+    int qon = pq_on(), con = pq_cls(), wild = pq_wild(), won = pw_on();
+    if (!qon && !con && !wild && !won) return;
+    if (won) {
+        t_pw_idx = idx;
+        t_pw_blk = block;
+        pw_free_entry(idx, block);
+    }
     if (!qon && !con && !wild) return;
     if (!pq_readable(block - 8u, 12u)) {
         /* The header itself is not range-readable. The wild watch still
@@ -931,7 +1364,7 @@ void ka_pool_q_free_entry(uint32_t idx, uint32_t block) {
     t_ctx = c;
     if (wild) pq_wild_check(&c, hp, hs);
     if (qon && (s_frees % PQ_STAT_EVERY) == 0u) pq_stats();
-    else if (wild && !qon && (s_wild_checks % PQ_STAT_EVERY) == 0u) pq_stats();
+    else if ((wild || won) && !qon && (s_frees % PQ_STAT_EVERY) == 0u) pq_stats();
 }
 
 /* Called at the free's own LeaveCriticalSection: the free has completed and
@@ -941,9 +1374,14 @@ void ka_pool_q_free_done(void) {
     pq_ctx c;
     pq_rec r;
     uint32_t hs, size, next;
-    if (!t_ctx.active) return;
+    if (!t_ctx.active) {
+        if (t_pw_blk) { pw_free_done(t_pw_idx, t_pw_blk); t_pw_blk = 0; }
+        return;
+    }
     c = t_ctx;
     t_ctx.active = 0;
+    t_pw_blk = 0;
+    pw_free_done(c.idx, c.block);
     if (!pq_on()) return;
     if (!pq_readable(c.block - 8u, 12u)) return;
 
@@ -1016,6 +1454,7 @@ void ka_pool_q_free_done(void) {
  * record the allocation call site and retire a matching quarantine record. */
 void ka_pool_q_alloc(uint32_t block) {
     uint32_t i;
+    pw_alloc(block);
     if (!pq_on()) return;
     if (!pq_readable(block - 8u, 12u)) return;
     pq_amap_put(block);
@@ -1039,7 +1478,7 @@ void ka_pool_q_alloc(uint32_t block) {
  * was recorded seconds earlier. */
 void ka_pool_q_dump(const char *why) {
     uint32_t i, n;
-    if (!pq_on() && !pq_cls() && !pq_wild()) return;
+    if (!pq_on() && !pq_cls() && !pq_wild() && s_pw != 1) return;
     /* The faulting thread still owns its free record; classify at the crash
      * state too, even if the post-lock pass already ran. */
     if (pq_cls() && t_ctx.active) pq_classify(why ? why : "crash");
@@ -1087,5 +1526,10 @@ void ka_pool_q_dump(const char *why) {
                 "nprev=%08X ftid=%u fret=%08X atid=%u seq=%u\n",
                 (s_seq - r->seq) + 1u, r->block, r->size, r->hsize, r->state,
                 r->next, r->nprev, r->ftid, r->fret, r->atid, r->seq);
+    }
+    if (s_pw == 1) {
+        char pwbuf[256];
+        pw_stats_line(pwbuf, sizeof pwbuf);
+        pq_line("%s\n", pwbuf);
     }
 }
