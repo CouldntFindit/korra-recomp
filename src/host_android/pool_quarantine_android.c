@@ -156,7 +156,7 @@ typedef struct {
 static pq_rec  s_ring[PQ_RING];
 static pq_amap s_amap[PQ_AMAP];
 static uint32_t s_seq;        /* last allocated sequence */
-static uint32_t s_head_seq;   /* oldest sequence still in the ring */
+static uint32_t s_pos;        /* push ordinal: total records ever pushed */
 static uint32_t s_count;      /* records in the ring */
 static uint32_t s_aseq;
 
@@ -526,17 +526,23 @@ static int pq_verify_rec(pq_rec *r, const char *why) {
     return -1;
 }
 
+/* Slot = the push ordinal, not the free sequence: pq_rec.seq skips values
+ * (a dropped/merged record still consumes one), so `seq % PQ_RING` can land on
+ * a live record. s_pos counts pushes only, and at full ring it wraps onto the
+ * oldest slot - exactly the record about to be evicted - so the verification
+ * and the overwrite name the same slot. */
 static void pq_ring_push(pq_rec *r) {
+    uint32_t slot = s_pos % PQ_RING;
     if (s_count >= PQ_RING) {
-        pq_rec *old = &s_ring[s_head_seq % PQ_RING];
+        pq_rec *old = &s_ring[slot];
         /* Verify the record being evicted: a record still free with an
          * unchanged size and chain position can only differ because someone
-         * wrote it after free(A). */
+         * wrote it after free(A). Then overwrite that same slot. */
         (void)pq_verify_rec(old, "evict");
-        s_head_seq++;
         s_count--;
     }
-    s_ring[r->seq % PQ_RING] = *r;
+    s_ring[slot] = *r;
+    s_pos++;
     s_count++;
 }
 
@@ -1046,7 +1052,7 @@ void ka_pool_q_dump(const char *why) {
     }
     n = s_count < PQ_RING ? s_count : PQ_RING;
     for (i = 0; i < n; i++) {
-        pq_rec *r = &s_ring[(s_head_seq + i) % PQ_RING];
+        pq_rec *r = &s_ring[(s_pos - n + i) % PQ_RING];
         if (!r->seq || r->state != PQ_REC_FREE) continue;
         (void)pq_verify_rec(r, why);
     }
@@ -1054,7 +1060,7 @@ void ka_pool_q_dump(const char *why) {
      * the chunk's neighbours even when the checksum matched. */
     n = s_count < 24u ? s_count : 24u;
     for (i = 0; i < n; i++) {
-        pq_rec *r = &s_ring[(s_head_seq + s_count - n + i) % PQ_RING];
+        pq_rec *r = &s_ring[(s_pos - n + i) % PQ_RING];
         if (!r->seq) continue;
         pq_line("[poolq] tail #%u blk=%08X sz=%u hdr=%08X st=%u next=%08X "
                 "nprev=%08X ftid=%u fret=%08X atid=%u seq=%u\n",
