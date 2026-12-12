@@ -37,15 +37,19 @@
  *     not a separate allocator.
  *   - reuse generation (2026-12-13): every record also keeps the alloc-map
  *     epoch of the allocation whose free it is (`aseq`; 0 = that allocation
- *     was the map miss that makes atid 0) and every allocation of the same
- *     block observed while the record is live (`regen`, saturated, with the
- *     newest one's site). Each judge line prints `gen=` in words:
- *     same-free-chunk (no allocation after the free, so a payload change is a
- *     post-free write), after-free-reuse (the record saw the block allocated
- *     again, or was live at its second free) or live-alloc (the map still
- *     holds the block, i.e. it is in use now). This is the question atid=0
- *     could not answer. The judgement itself is unchanged and it reads host
- *     arrays only, never guest memory.
+ *     was the map miss that makes atid 0) and, per block, the allocations
+ *     observed while the record is live (`regen`, saturated, with the newest
+ *     one's epoch/tid/ret in ra=). A judged record is always still the same
+ *     free chunk - any observed allocation retires it as REUSED before it can
+ *     be judged - so a judge line prints `gen=` in words: same-free-chunk (the
+ *     map knows this free's allocation and no reuse was seen: the payload
+ *     change is a post-free write), unknown (aseq 0: the map missed the
+ *     allocation, so the same ~5.5 % miss could have hidden a reuse and this
+ *     line cannot exclude it) or live-alloc (the map still holds the block, so
+ *     header and map disagree). The REUSED side - a reuse the hooks did see -
+ *     is what regen/ra= report on the dump's ring tail, where REUSED records
+ *     are printed. Judgement itself is unchanged and no guest memory is read
+ *     after the free.
  *
  * What it deliberately does NOT do: it never prevents the guest allocator from
  * reusing a block (that would need a hook the host does not have - the free is
@@ -165,15 +169,16 @@ typedef struct {
     uint8_t  nffrom;
     /* Reuse generation (2026-12-13). `aseq` is the alloc-map epoch of the
      * allocation whose free this record is (0 = that allocation was a map
-     * miss, the reason four catches print atid=0). `regen` counts the
+     * miss, i.e. the same entry whose absence makes atid 0). `regen` counts the
      * allocations of this block observed while the record was live, with the
-     * site of the newest one: an allocation seen after the free is a reuse,
-     * zero is the same free chunk a writer changed. Recorded here, on the
-     * quarantined record, because the map entry is consumed by the free that
-     * created it and cannot answer the question later. */
+     * site of the newest one (raseq/ratid/raret). Any such observation
+     * retires the record as REUSED, so these three are printed on the ring's
+     * tail/dump lines, where REUSED records are shown; a record that is still
+     * judged (state FREE) never saw one. Kept on the record because the map
+     * entry is consumed by the free that created it. */
     uint32_t aseq;
     uint32_t regen;
-    uint32_t raseq, ratid, raret, rasp;
+    uint32_t raseq, ratid, raret;
 } pq_rec;
 
 typedef struct {
@@ -379,14 +384,18 @@ static pq_amap *pq_amap_find(uint32_t block, int insert) {
     return (insert && tomb) ? tomb : NULL;
 }
 
-static void pq_amap_put(uint32_t block) {
+/* Returns the epoch the new entry got, 0 when the table had no slot: the
+ * caller stores it with the reuse it just observed, so the epoch on a record
+ * is the entry's own and not whatever s_aseq happens to hold. */
+static uint32_t pq_amap_put(uint32_t block) {
     pq_amap *e = pq_amap_find(block, 1);
-    if (!e) return;
+    if (!e) return 0;
     e->block = block;
     e->seq = ++s_aseq;
     e->tid = ka_guest_tid();
     e->ret = pq_word(g_ebp + 4u);
     e->sp = g_esp;
+    return e->seq;
 }
 
 static int pq_amap_take(uint32_t block, pq_ctx *c) {
@@ -402,27 +411,28 @@ static int pq_amap_take(uint32_t block, pq_ctx *c) {
     return 1;
 }
 
-/* Reuse-generation verdict for a judge line (VICTIM/OFFSET), read-only over
- * guest memory: the map is the free's own inverse (pq_amap_take removes the
- * entry when the block is freed), so an entry for this block at judgement time
- * can only come from an allocation that happened AFTER this record was pushed.
- * Otherwise the record's own `regen` says whether an allocation of the block
- * was observed while the record was live; zero means the chunk never left the
- * free state it was recorded in, so a payload change is a post-free write, not
- * reuse. `aseq` (in the same-free-chunk case) names the alloc-map epoch of the
- * free's own allocation, 0 when that allocation was the map miss that made
- * `atid` 0. Formats the whole verdict, so a catch line states it in words. */
+/* Reuse-generation verdict for a judge line (VICTIM/OFFSET). Host-only: it
+ * reads the quarantine's own map, never guest memory (the free already took
+ * every guest word the record needs). The map is the free's own inverse -
+ * pq_amap_take removes the block's entry when it is freed - so an entry for
+ * this block at judgement time can only come from an allocation AFTER this
+ * record was pushed (live-alloc: header and map disagree, worth a line).
+ * Otherwise the record's own `aseq` decides between the two cases the old
+ * `atid=0` could not: the map knows the allocation behind this free
+ * (same-free-chunk, so no reuse happened and the payload change is a post-free
+ * write), or it missed that allocation (unknown, so the same ~5.5 % miss could
+ * also have hidden a reuse and nothing here can exclude it). `regen` is not
+ * consulted: a record that saw an allocation is retired REUSED before it can
+ * be judged, so it is reported on the tail/dump lines instead. */
 static void pq_gen_str(const pq_rec *r, char *out, size_t cap) {
     pq_amap *e = pq_amap_find(r->block, 0);
     if (e) {
         snprintf(out, cap, "live-alloc(tid=%u seq=%u ret=%08X)", e->tid, e->seq,
                  e->ret);
-    } else if (r->regen) {
-        snprintf(out, cap,
-                 "after-free-reuse(regen=%u tid=%u seq=%u ret=%08X sp=%08X)",
-                 r->regen, r->ratid, r->raseq, r->raret, r->rasp);
-    } else {
+    } else if (r->aseq) {
         snprintf(out, cap, "same-free-chunk(aseq=%u)", r->aseq);
+    } else {
+        snprintf(out, cap, "unknown(aseq=0,map-miss)");
     }
 }
 
@@ -597,7 +607,7 @@ static int pq_verify_rec(pq_rec *r, const char *why) {
         pq_line("[poolq] VICTIM %s blk=%08X chunk=%08X sz=%u pool=%08X "
                 "next=%08X nprev=%08X nsize=%08X hdr=%08X tail0=%08X was=%08X "
                 "mutation=%s ftid=%u fstack=%08X/%08X/%08X "
-                "atid=%u astack=%08X/%08X/%08X aseq=%u regen=%u gen=%s "
+                "atid=%u astack=%08X/%08X/%08X aseq=%u gen=%s "
                 "seq=%u\n",
                 why ? why : "?", r->block, r->chunk, r->size, r->pool,
                 r->next, r->nprev, r->nsize, r->hsize, tail0, r->tail[0],
@@ -605,7 +615,7 @@ static int pq_verify_rec(pq_rec *r, const char *why) {
                 r->ftid, pq_word(r->fsp), pq_word(r->fsp + 4u),
                 pq_word(r->fsp + 8u), r->atid, pq_word(r->asp),
                 pq_word(r->asp + 4u), pq_word(r->asp + 8u), r->aseq,
-                r->regen, gs, r->seq);
+                gs, r->seq);
     }
     /* Offset-naming pass: same record, still judged above, so the offsets
      * below belong to the same still-free/same-size chunk. */
@@ -648,17 +658,24 @@ static void pw_stats_line(char *buf, size_t cap);
 
 static void pq_stats(void) {
     uint32_t pok_n, pok_b = 0, slot_n, slot_b = 0, guard_n, guard_b = 0;
+    char xb[24];
+    /* rgen only exists under debug.korra.poolq=1, and this line is also
+     * printed when only poolwild/poolwatch armed it (the caller's
+     * `(wild || won) && !qon` branch): print the field only when the ring is
+     * live, so a 0 cannot be read as "no reuse happened". */
+    xb[0] = 0;
+    if (pq_on()) snprintf(xb, sizeof xb, " rgen=%u", s_qgen);
     ka_log("[poolq] stats frees=%u bit1=%u bit1_prev0=%u bit1_bad=%u "
            "live_tail=%u rec=%u merged=%u reuse=%u stale=%u ver_ok=%u "
            "ver_bad=%u double=%u ring=%u class=%u(a=%u b=%u b3=%u b4=%u "
            "other=%u) wild=%u/%u seg=%u(shad=%u trunc=%u loc=%u word=%u "
-           "beyond=%u clean=%u rgen=%u)",
+           "beyond=%u clean=%u%s)",
            s_frees, s_bit1, s_bit1_prev0, s_bit1_bad,
            s_live_tail, s_rec, s_merged, s_qreuse, s_qstale,
            s_qok, s_qbad, s_double, s_count, s_cls_runs, s_cls_a, s_cls_b,
            s_cls_b3, s_cls_b4, s_cls_other, s_wild_checks, s_wild_hits,
            s_segrec, s_segshad, s_segtrunc, s_segloc, s_segword,
-           s_segbeyond, s_segclean, s_qgen);
+           s_segbeyond, s_segclean, xb);
     /* Sequenced, not nested in one call: reading pok_b in the same argument
      * list as ka_pool_ok_rejects(&pok_b) has unspecified evaluation order. */
     pok_n = ka_pool_ok_rejects(&pok_b);
@@ -1412,15 +1429,14 @@ void ka_pool_q_free_entry(uint32_t idx, uint32_t block) {
                     s_qreuse++;
                     /* Reuse generation: the block is live at its second free,
                      * so it was allocated after the recorded free even if the
-                     * alloc hook never saw that allocation. `aseq` is the map
-                     * epoch the free just retired (0 = a further map miss),
-                     * and regen is what a later judge line reads. */
+                     * alloc hook never saw that allocation. `raseq` is the map
+                     * epoch the free just retired (0 = a further map miss), and
+                     * the tail line reports it on this REUSED record. */
                     pq_bump(&r->regen);
                     pq_bump(&s_qgen);
                     r->raseq = c.aseq;
                     r->ratid = c.atid;
                     r->raret = c.aret;
-                    r->rasp = c.asp;
                 } else {
                     s_double++;
                     if (s_logged < PQ_LOG_CAP) {
@@ -1534,21 +1550,24 @@ void ka_pool_q_free_done(void) {
  * record the allocation call site and retire a matching quarantine record. */
 void ka_pool_q_alloc(uint32_t block) {
     pq_rec *hit = NULL;
-    uint32_t i;
+    uint32_t i, aep;
     pw_alloc(block);
     if (!pq_on()) return;
     if (!pq_readable(block - 8u, 12u)) return;
-    pq_amap_put(block);
+    aep = pq_amap_put(block);
     /* Reuse generation: this is the only place the *site* of the allocation
-     * that takes a quarantined block is still known (tid, [ebp+4], esp), so it
-     * is stored on the record even after the record has been retired as
-     * REUSED - that is what lets a later catch line say "allocated after the
-     * free" instead of leaving atid=0 ambiguous. Newest record wins: a block
-     * can be freed, reused and freed again while both records sit on the
-     * ring, and the newest one is the generation currently in use. */
-    for (i = 0; i < PQ_RING; i++) {
-        pq_rec *r = &s_ring[i];
-        if (r->seq && r->block == block && (!hit || r->seq > hit->seq)) hit = r;
+     * that takes a quarantined block is still known (tid, [ebp+4], ret), so it
+     * is stored on the record - including a record already retired as REUSED,
+     * because that is the record whose tail line reports the reuse. Newest
+     * first, stopping at the first match or the first empty slot: records are
+     * pushed in slot order, so a block freed recently is a few slots away and
+     * the walk never exceeds the old full scan. Same non-atomic ring read the
+     * old loop did (another pool's free_done can replace a slot under its own
+     * lock); the stop-at-first-match keeps that window as narrow as it was. */
+    for (i = 1; i <= PQ_RING; i++) {
+        pq_rec *r = &s_ring[(s_pos - i) % PQ_RING];
+        if (!r->seq) break;
+        if (r->block == block) { hit = r; break; }
     }
     if (!hit) return;
     if (hit->state == PQ_REC_FREE) {
@@ -1559,10 +1578,9 @@ void ka_pool_q_alloc(uint32_t block) {
         pq_bump(&s_qgen);
     }
     pq_bump(&hit->regen);
-    hit->raseq = s_aseq;
+    hit->raseq = aep;          /* epoch this put got, 0 = no slot */
     hit->ratid = ka_guest_tid();
     hit->raret = pq_word(g_ebp + 4u);
-    hit->rasp = g_esp;
 }
 
 /* ---- crash dump --------------------------------------------------------- */
@@ -1573,21 +1591,26 @@ void ka_pool_q_alloc(uint32_t block) {
  * was recorded seconds earlier. */
 void ka_pool_q_dump(const char *why) {
     uint32_t i, n;
+    char xb[24];
     if (!pq_on() && !pq_cls() && !pq_wild() && s_pw != 1) return;
     /* The faulting thread still owns its free record; classify at the crash
      * state too, even if the post-lock pass already ran. */
     if (pq_cls() && t_ctx.active) pq_classify(why ? why : "crash");
+    /* Same gate as pq_stats: this line also prints for a run that armed only
+     * the classifier/wild watch/page watch, and rgen only counts under poolq. */
+    xb[0] = 0;
+    if (pq_on()) snprintf(xb, sizeof xb, " rgen=%u", s_qgen);
     pq_line("[poolq] dump %s frees=%u bit1=%u bit1_prev0=%u bit1_bad=%u "
             "live_tail=%u rec=%u merged=%u reuse=%u stale=%u ver_ok=%u "
             "ver_bad=%u double=%u ring=%u seq=%u class=%u(a=%u b=%u b3=%u "
             "b4=%u other=%u) wild=%u/%u seg=%u(shad=%u trunc=%u loc=%u "
-            "word=%u beyond=%u clean=%u rgen=%u)\n",
+            "word=%u beyond=%u clean=%u%s)\n",
             why ? why : "?", s_frees, s_bit1, s_bit1_prev0, s_bit1_bad,
             s_live_tail, s_rec, s_merged, s_qreuse, s_qstale, s_qok, s_qbad,
             s_double, s_count, s_seq, s_cls_runs, s_cls_a, s_cls_b, s_cls_b3,
             s_cls_b4, s_cls_other, s_wild_checks, s_wild_hits,
             s_segrec, s_segshad, s_segtrunc, s_segloc, s_segword,
-            s_segbeyond, s_segclean, s_qgen);
+            s_segbeyond, s_segclean, xb);
     {
         char line[400];
         int len = snprintf(line, sizeof line, "[poolq] per-pool frees:");
@@ -1612,17 +1635,21 @@ void ka_pool_q_dump(const char *why) {
         (void)pq_verify_rec(r, why);
     }
     /* The last records, victim or not: the free order around the fault names
-     * the chunk's neighbours even when the checksum matched. */
+     * the chunk's neighbours even when the checksum matched. `aseq`/`regen`
+     * are the record's own generation: regen>0 means the block was allocated
+     * again after this free (the record is then REUSED), and ra= is that
+     * allocation's map epoch/tid/ret; regen=0 with aseq=0 is the map miss a
+     * catch line reports as unknown. */
     n = s_count < 24u ? s_count : 24u;
     for (i = 0; i < n; i++) {
         pq_rec *r = &s_ring[(s_pos - n + i) % PQ_RING];
         if (!r->seq) continue;
         pq_line("[poolq] tail #%u blk=%08X sz=%u hdr=%08X st=%u next=%08X "
                 "nprev=%08X ftid=%u fret=%08X atid=%u aseq=%u regen=%u "
-                "seq=%u\n",
+                "ra=%u/%u/%08X seq=%u\n",
                 (s_seq - r->seq) + 1u, r->block, r->size, r->hsize, r->state,
                 r->next, r->nprev, r->ftid, r->fret, r->atid, r->aseq,
-                r->regen, r->seq);
+                r->regen, r->raseq, r->ratid, r->raret, r->seq);
     }
     if (s_pw == 1) {
         char pwbuf[256];
