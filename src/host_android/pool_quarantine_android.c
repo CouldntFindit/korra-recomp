@@ -50,6 +50,14 @@
  *     is what regen/ra= report on the dump's ring tail, where REUSED records
  *     are printed. Judgement itself is unchanged and no guest memory is read
  *     after the free.
+ *   - bad free argument (2026-12-13, the first test of every free): the block
+ *     argument is compared with each record's still-free payload range
+ *     [block, block+size). A block strictly inside one is an interior/reuse
+ *     pointer freed as if it were a chunk start; the record is confirmed live
+ *     (bit 0 set, size unchanged) before one [poolq] BADARG line is printed
+ *     with the containing block/size/seq, the caller ([ebp+4]), the two frames
+ *     above it, and the tid. Read-only, never withholds the free; the stats
+ *     line carries `badarg=hits/checks`.
  *
  * What it deliberately does NOT do: it never prevents the guest allocator from
  * reusing a block (that would need a hook the host does not have - the free is
@@ -230,6 +238,11 @@ static uint32_t s_segrec, s_segshad, s_segtrunc, s_segloc, s_segword,
  * hunt cannot judge as "still the same free chunk". Saturated like the
  * 2026-12-08 reject counters. */
 static uint32_t s_qgen;
+/* Interior-pointer free watch (under debug.korra.poolq=1). `checks` counts
+ * every free the test saw; `hits` counts reported interior frees. The last
+ * logged tuple is kept so a repeated identical free cannot refill the log. */
+static uint32_t s_badarg_checks, s_badarg_hits;
+static uint32_t s_badarg_blk, s_badarg_in, s_badarg_seq;
 
 /* Saturating increment: 0xFFFFFFFF stays the ceiling, so a long soak cannot
  * wrap a denominator to a small number. Same shape as the reject counters. */
@@ -669,13 +682,13 @@ static void pq_stats(void) {
            "live_tail=%u rec=%u merged=%u reuse=%u stale=%u ver_ok=%u "
            "ver_bad=%u double=%u ring=%u class=%u(a=%u b=%u b3=%u b4=%u "
            "other=%u) wild=%u/%u seg=%u(shad=%u trunc=%u loc=%u word=%u "
-           "beyond=%u clean=%u%s)",
+           "beyond=%u clean=%u badarg=%u/%u%s)",
            s_frees, s_bit1, s_bit1_prev0, s_bit1_bad,
            s_live_tail, s_rec, s_merged, s_qreuse, s_qstale,
            s_qok, s_qbad, s_double, s_count, s_cls_runs, s_cls_a, s_cls_b,
            s_cls_b3, s_cls_b4, s_cls_other, s_wild_checks, s_wild_hits,
            s_segrec, s_segshad, s_segtrunc, s_segloc, s_segword,
-           s_segbeyond, s_segclean, xb);
+           s_segbeyond, s_segclean, s_badarg_hits, s_badarg_checks, xb);
     /* Sequenced, not nested in one call: reading pok_b in the same argument
      * list as ka_pool_ok_rejects(&pok_b) has unspecified evaluation order. */
     pok_n = ka_pool_ok_rejects(&pok_b);
@@ -1343,12 +1356,69 @@ void ka_pool_classify_locked(void) {
 
 /* ---- the free hooks ----------------------------------------------------- */
 
+/* Interior-pointer free watch (2026-12-13). A free's argument must be the start
+ * of a chunk; a caller that passes a pointer INTO a chunk - a stale interior or
+ * reused pointer - makes the allocator read payload bytes as a chunk header,
+ * exactly the shape that puts a wild size/prev into the tree. The test is cheap
+ * and read-only: the incoming block is compared arithmetically with every
+ * quarantined record's still-free payload range [block, block+size); a range hit
+ * is then confirmed against the live header (bit 0 still set, size unchanged),
+ * so a legitimately split/coalesced chunk whose record has not been retired yet
+ * is not reported. No guest memory is written and the free is never withheld.
+ * One [poolq] BADARG line per new tuple, capped by the shared log budget; the
+ * counters are uncapped, so a clean run still states hits over checks. */
+static void pq_badarg(uint32_t block) {
+    uint32_t i;
+    pq_bump(&s_badarg_checks);
+    if (!block) return;
+    for (i = 0; i < PQ_RING; i++) {
+        pq_rec *r = &s_ring[i];
+        uint32_t hs;
+        if (!r->seq || r->state != PQ_REC_FREE) continue;
+        if (block <= r->block || r->size == 0u) continue;
+        if ((block - r->block) >= r->size) continue;   /* not interior */
+        /* The record is only "live" if its chunk is still the same free chunk:
+         * a split or coalesce changes the header size, and an allocation clears
+         * bit 0. Either disagreement means a stale range, not an interior free. */
+        if (!pq_readable(r->chunk + 4u, 4u)) continue;
+        hs = MEM32(r->chunk + 4u);
+        if (!(hs & 1u) || (hs & ~3u) != r->size) continue;
+        if (block == s_badarg_blk && r->block == s_badarg_in &&
+            r->seq == s_badarg_seq) return;            /* already reported */
+        s_badarg_blk = block;
+        s_badarg_in = r->block;
+        s_badarg_seq = r->seq;
+        pq_bump(&s_badarg_hits);
+        if (s_logged < PQ_LOG_CAP) {
+            uint32_t from[4];
+            char fb[64];
+            int nf = pq_from_chain(g_ebp, from, 4), fl = 0, k;
+            /* chain = the two frames above the free's own caller (from[0] is
+             * [ebp+4], printed separately as caller=). */
+            for (k = 1; k < nf && k <= 2 && fl < (int)sizeof fb - 9; k++)
+                fl += snprintf(fb + (size_t)fl, sizeof fb - (size_t)fl,
+                               "%s%08X", k > 1 ? "," : "", from[k]);
+            fb[fl] = 0;
+            s_logged++;
+            pq_line("[poolq] BADARG free block=%08X inside=%08X sz=%u seq=%u "
+                    "caller=%08X chain=%s tid=%u\n",
+                    block, r->block, r->size, r->seq, pq_word(g_ebp + 4u),
+                    nf > 1 ? fb : "-", ka_guest_tid());
+        }
+        return;
+    }
+}
+
 /* Called at the free's own EnterCriticalSection, before the pool lock. */
 void ka_pool_q_free_entry(uint32_t idx, uint32_t block) {
     pq_ctx c;
     uint32_t hs, hp;
     int qon = pq_on(), con = pq_cls(), wild = pq_wild(), won = pw_on();
     if (!qon && !con && !wild && !won) return;
+    /* Interior-pointer test first: it needs no guest header read, only the
+     * quarantined ranges, and it names a bad free argument before any other
+     * instrument consumes the event. */
+    if (qon) pq_badarg(block);
     if (won) {
         t_pw_idx = idx;
         t_pw_blk = block;
@@ -1604,13 +1674,13 @@ void ka_pool_q_dump(const char *why) {
             "live_tail=%u rec=%u merged=%u reuse=%u stale=%u ver_ok=%u "
             "ver_bad=%u double=%u ring=%u seq=%u class=%u(a=%u b=%u b3=%u "
             "b4=%u other=%u) wild=%u/%u seg=%u(shad=%u trunc=%u loc=%u "
-            "word=%u beyond=%u clean=%u%s)\n",
+            "word=%u beyond=%u clean=%u badarg=%u/%u%s)\n",
             why ? why : "?", s_frees, s_bit1, s_bit1_prev0, s_bit1_bad,
             s_live_tail, s_rec, s_merged, s_qreuse, s_qstale, s_qok, s_qbad,
             s_double, s_count, s_seq, s_cls_runs, s_cls_a, s_cls_b, s_cls_b3,
             s_cls_b4, s_cls_other, s_wild_checks, s_wild_hits,
             s_segrec, s_segshad, s_segtrunc, s_segloc, s_segword,
-            s_segbeyond, s_segclean, xb);
+            s_segbeyond, s_segclean, s_badarg_hits, s_badarg_checks, xb);
     {
         char line[400];
         int len = snprintf(line, sizeof line, "[poolq] per-pool frees:");
