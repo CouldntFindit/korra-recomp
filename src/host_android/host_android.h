@@ -64,7 +64,17 @@ void      ka_pool_guard_free(uint32_t pool_index, uint32_t block);
  *                           matching pool-3 free (0x221E0000..0x22200000, sizes
  *                           24/28/32/44/64), one slot on every thread; the
  *                           sampled ip/tid name the writer ([pw] HIT line).
- *                           Independent of poolq. No mprotect, no guest write. */
+ *                           Independent of poolq. No mprotect, no guest write.
+ *
+ * 2026-12-13: with debug.korra.poolq=1 every quarantine record also keeps its
+ * block's reuse generation - `aseq`, the alloc-map epoch of the allocation
+ * whose free the record is (0 = the map missed that allocation, which is why
+ * four catches print atid=0), `regen`, the allocations of that block observed
+ * while the record is live (saturated), and the newest one's site - so a catch
+ * line can state `gen=same-free-chunk` (a payload change is a post-free write)
+ * or `gen=after-free-reuse` (the block was allocated after the free) instead of
+ * leaving the question open. Recorded through the existing hooks, no new
+ * property, no guest write, judgement unchanged. */
 void      ka_pool_q_free_entry(uint32_t pool_index, uint32_t block);
 void      ka_pool_q_free_done(void);          /* at the free's LeaveCS */
 void      ka_pool_q_alloc(uint32_t block);    /* at sub_00829000's LeaveCS */

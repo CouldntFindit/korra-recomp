@@ -35,6 +35,17 @@
  *     256 B), ftid, the free-time ebp-chain attempt and atid. atid == 0 is a
  *     map miss (pre-enable alloc, table pressure, non-hooked alloc path),
  *     not a separate allocator.
+ *   - reuse generation (2026-12-13): every record also keeps the alloc-map
+ *     epoch of the allocation whose free it is (`aseq`; 0 = that allocation
+ *     was the map miss that makes atid 0) and every allocation of the same
+ *     block observed while the record is live (`regen`, saturated, with the
+ *     newest one's site). Each judge line prints `gen=` in words:
+ *     same-free-chunk (no allocation after the free, so a payload change is a
+ *     post-free write), after-free-reuse (the record saw the block allocated
+ *     again, or was live at its second free) or live-alloc (the map still
+ *     holds the block, i.e. it is in use now). This is the question atid=0
+ *     could not answer. The judgement itself is unchanged and it reads host
+ *     arrays only, never guest memory.
  *
  * What it deliberately does NOT do: it never prevents the guest allocator from
  * reusing a block (that would need a hook the host does not have - the free is
@@ -152,6 +163,17 @@ typedef struct {
     uint8_t  nshad;      /* shadow words stored (0 when the payload is big) */
     uint32_t ffrom[4];   /* free-time ebp-chain attempt (often empty: dummy ret) */
     uint8_t  nffrom;
+    /* Reuse generation (2026-12-13). `aseq` is the alloc-map epoch of the
+     * allocation whose free this record is (0 = that allocation was a map
+     * miss, the reason four catches print atid=0). `regen` counts the
+     * allocations of this block observed while the record was live, with the
+     * site of the newest one: an allocation seen after the free is a reuse,
+     * zero is the same free chunk a writer changed. Recorded here, on the
+     * quarantined record, because the map entry is consumed by the free that
+     * created it and cannot answer the question later. */
+    uint32_t aseq;
+    uint32_t regen;
+    uint32_t raseq, ratid, raret, rasp;
 } pq_rec;
 
 typedef struct {
@@ -165,7 +187,7 @@ typedef struct {
     int      classified;
     uint32_t idx, block, chunk, pool, region;
     uint32_t ftid, fret, fsp;
-    uint32_t atid, aret, asp;
+    uint32_t atid, aret, asp, aseq;
     int      have_alloc;
     uint32_t h_prev, h_size;
     uint32_t ffrom[4];   /* ebp-chain at free entry (dummy returns => empty) */
@@ -198,6 +220,15 @@ static uint32_t s_wild_checks, s_wild_hits;
 /* Offset-naming denominators (instrument (a), under debug.korra.poolq=1). */
 static uint32_t s_segrec, s_segshad, s_segtrunc, s_segloc, s_segword,
                 s_segbeyond, s_segclean;
+/* Reuse-generation denominators (under debug.korra.poolq=1): records whose
+ * block was seen allocated again after the free, i.e. the records the writer
+ * hunt cannot judge as "still the same free chunk". Saturated like the
+ * 2026-12-08 reject counters. */
+static uint32_t s_qgen;
+
+/* Saturating increment: 0xFFFFFFFF stays the ceiling, so a long soak cannot
+ * wrap a denominator to a small number. Same shape as the reject counters. */
+static void pq_bump(uint32_t *c) { if (*c != 0xFFFFFFFFu) (*c)++; }
 
 static __thread pq_ctx t_ctx;
 
@@ -365,9 +396,34 @@ static int pq_amap_take(uint32_t block, pq_ctx *c) {
     c->atid = e->tid;
     c->aret = e->ret;
     c->asp = e->sp;
+    c->aseq = e->seq;      /* the epoch this free retires */
     memset(e, 0, sizeof *e);
     e->block = PQ_AMAP_TOMB;
     return 1;
+}
+
+/* Reuse-generation verdict for a judge line (VICTIM/OFFSET), read-only over
+ * guest memory: the map is the free's own inverse (pq_amap_take removes the
+ * entry when the block is freed), so an entry for this block at judgement time
+ * can only come from an allocation that happened AFTER this record was pushed.
+ * Otherwise the record's own `regen` says whether an allocation of the block
+ * was observed while the record was live; zero means the chunk never left the
+ * free state it was recorded in, so a payload change is a post-free write, not
+ * reuse. `aseq` (in the same-free-chunk case) names the alloc-map epoch of the
+ * free's own allocation, 0 when that allocation was the map miss that made
+ * `atid` 0. Formats the whole verdict, so a catch line states it in words. */
+static void pq_gen_str(const pq_rec *r, char *out, size_t cap) {
+    pq_amap *e = pq_amap_find(r->block, 0);
+    if (e) {
+        snprintf(out, cap, "live-alloc(tid=%u seq=%u ret=%08X)", e->tid, e->seq,
+                 e->ret);
+    } else if (r->regen) {
+        snprintf(out, cap,
+                 "after-free-reuse(regen=%u tid=%u seq=%u ret=%08X sp=%08X)",
+                 r->regen, r->ratid, r->raseq, r->raret, r->rasp);
+    } else {
+        snprintf(out, cap, "same-free-chunk(aseq=%u)", r->aseq);
+    }
 }
 
 /* ---- the ring ----------------------------------------------------------- */
@@ -380,19 +436,20 @@ static int pq_amap_take(uint32_t block, pq_ctx *c) {
  * Read-only: recomputes hashes and re-reads the live payload, never writes. */
 static void pq_locate(pq_rec *r, const char *why) {
     uint32_t i, ndiff = 0, first = 0;
-    char fb[96];
+    char fb[96], gs[96];
     int fl = 0, k;
     for (k = 0; k < r->nffrom && fl < (int)sizeof fb - 9; k++)
         fl += snprintf(fb + (size_t)fl, sizeof fb - (size_t)fl, "%s%08X",
                        k ? "," : "", r->ffrom[k]);
     fb[fl] = 0;
+    pq_gen_str(r, gs, sizeof gs);
     if (!r->nseg) {
         if (s_logged < PQ_LOG_CAP) {
             s_logged++;
             pq_line("[poolq] OFFSET %s seq=%u blk=%08X sz=%u idx=%u kind=noseg "
-                    "ftid=%u fret=%08X from=%s atid=%u\n",
+                    "ftid=%u fret=%08X from=%s atid=%u gen=%s\n",
                     why ? why : "?", r->seq, r->block, r->size, r->idx,
-                    r->ftid, r->fret, r->nffrom ? fb : "-", r->atid);
+                    r->ftid, r->fret, r->nffrom ? fb : "-", r->atid, gs);
         }
         return;
     }
@@ -415,10 +472,10 @@ static void pq_locate(pq_rec *r, const char *why) {
                 s_logged++;
                 pq_line("[poolq] OFFSET %s seq=%u blk=%08X sz=%u idx=%u "
                         "kind=word off=%u old=%08X new=%08X n=%u ftid=%u "
-                        "fret=%08X from=%s atid=%u\n",
+                        "fret=%08X from=%s atid=%u gen=%s\n",
                         why ? why : "?", r->seq, r->block, r->size, r->idx,
                         8u + wfirst * 4u, wold, wnew, nwdiff, r->ftid,
-                        r->fret, r->nffrom ? fb : "-", r->atid);
+                        r->fret, r->nffrom ? fb : "-", r->atid, gs);
             }
         } else {
             /* Whole sum differs but every shadowed word matches: the change
@@ -429,10 +486,10 @@ static void pq_locate(pq_rec *r, const char *why) {
             if (s_logged < PQ_LOG_CAP) {
                 s_logged++;
                 pq_line("[poolq] OFFSET %s seq=%u blk=%08X sz=%u idx=%u "
-                        "kind=%s ftid=%u fret=%08X from=%s atid=%u\n",
+                        "kind=%s ftid=%u fret=%08X from=%s atid=%u gen=%s\n",
                         why ? why : "?", r->seq, r->block, r->size, r->idx,
                         r->trunc ? "beyond-shadow" : "shadow-clean",
-                        r->ftid, r->fret, r->nffrom ? fb : "-", r->atid);
+                        r->ftid, r->fret, r->nffrom ? fb : "-", r->atid, gs);
             }
         }
         return;
@@ -451,31 +508,32 @@ static void pq_locate(pq_rec *r, const char *why) {
             s_logged++;
             pq_line("[poolq] OFFSET %s seq=%u blk=%08X sz=%u idx=%u kind=seg "
                     "off=%u old=%08X new=%08X n=%u live=%08X,%08X,%08X,%08X "
-                    "ftid=%u fret=%08X from=%s atid=%u\n",
+                    "ftid=%u fret=%08X from=%s atid=%u gen=%s\n",
                     why ? why : "?", r->seq, r->block, r->size, r->idx,
                     8u + first * 16u, r->segsum[first],
                     pq_seg_hash(r->block, first), ndiff,
                     pq_word(base), pq_word(base + 4u),
                     pq_word(base + 8u), pq_word(base + 12u),
-                    r->ftid, r->fret, r->nffrom ? fb : "-", r->atid);
+                    r->ftid, r->fret, r->nffrom ? fb : "-", r->atid, gs);
         }
     } else if (r->trunc) {
         s_segbeyond++;
         if (s_logged < PQ_LOG_CAP) {
             s_logged++;
             pq_line("[poolq] OFFSET %s seq=%u blk=%08X sz=%u idx=%u "
-                    "kind=beyond-window ftid=%u fret=%08X from=%s atid=%u\n",
+                    "kind=beyond-window ftid=%u fret=%08X from=%s atid=%u "
+                    "gen=%s\n",
                     why ? why : "?", r->seq, r->block, r->size, r->idx,
-                    r->ftid, r->fret, r->nffrom ? fb : "-", r->atid);
+                    r->ftid, r->fret, r->nffrom ? fb : "-", r->atid, gs);
         }
     } else {
         s_segclean++;
         if (s_logged < PQ_LOG_CAP) {
             s_logged++;
             pq_line("[poolq] OFFSET %s seq=%u blk=%08X sz=%u idx=%u "
-                    "kind=seg-clean ftid=%u fret=%08X from=%s atid=%u\n",
+                    "kind=seg-clean ftid=%u fret=%08X from=%s atid=%u gen=%s\n",
                     why ? why : "?", r->seq, r->block, r->size, r->idx,
-                    r->ftid, r->fret, r->nffrom ? fb : "-", r->atid);
+                    r->ftid, r->fret, r->nffrom ? fb : "-", r->atid, gs);
         }
     }
 }
@@ -503,6 +561,11 @@ static int pq_verify_rec(pq_rec *r, const char *why) {
     if (!(hs & 1u)) {
         r->state = PQ_REC_REUSED;      /* live again: legitimate reuse */
         s_qreuse++;
+        /* Reuse generation: the block left the free state, so whoever
+         * allocated it was not seen by the alloc hook (a map/ring miss). That
+         * is still a generation advance, and the tail line reports it. */
+        pq_bump(&r->regen);
+        pq_bump(&s_qgen);
         return 0;
     }
     if ((hs & ~3u) != r->size) {
@@ -528,17 +591,21 @@ static int pq_verify_rec(pq_rec *r, const char *why) {
     r->state = PQ_REC_VICTIM;
     if (s_logged < PQ_LOG_CAP) {
         uint32_t tail0 = pq_word(r->block + r->size - 4u);
+        char gs[96];
         s_logged++;
+        pq_gen_str(r, gs, sizeof gs);
         pq_line("[poolq] VICTIM %s blk=%08X chunk=%08X sz=%u pool=%08X "
                 "next=%08X nprev=%08X nsize=%08X hdr=%08X tail0=%08X was=%08X "
                 "mutation=%s ftid=%u fstack=%08X/%08X/%08X "
-                "atid=%u astack=%08X/%08X/%08X seq=%u\n",
+                "atid=%u astack=%08X/%08X/%08X aseq=%u regen=%u gen=%s "
+                "seq=%u\n",
                 why ? why : "?", r->block, r->chunk, r->size, r->pool,
                 r->next, r->nprev, r->nsize, r->hsize, tail0, r->tail[0],
                 (tail0 != r->tail[0]) ? "tail-4" : "payload",
                 r->ftid, pq_word(r->fsp), pq_word(r->fsp + 4u),
                 pq_word(r->fsp + 8u), r->atid, pq_word(r->asp),
-                pq_word(r->asp + 4u), pq_word(r->asp + 8u), r->seq);
+                pq_word(r->asp + 4u), pq_word(r->asp + 8u), r->aseq,
+                r->regen, gs, r->seq);
     }
     /* Offset-naming pass: same record, still judged above, so the offsets
      * below belong to the same still-free/same-size chunk. */
@@ -585,12 +652,13 @@ static void pq_stats(void) {
            "live_tail=%u rec=%u merged=%u reuse=%u stale=%u ver_ok=%u "
            "ver_bad=%u double=%u ring=%u class=%u(a=%u b=%u b3=%u b4=%u "
            "other=%u) wild=%u/%u seg=%u(shad=%u trunc=%u loc=%u word=%u "
-           "beyond=%u clean=%u)", s_frees, s_bit1, s_bit1_prev0, s_bit1_bad,
+           "beyond=%u clean=%u rgen=%u)",
+           s_frees, s_bit1, s_bit1_prev0, s_bit1_bad,
            s_live_tail, s_rec, s_merged, s_qreuse, s_qstale,
            s_qok, s_qbad, s_double, s_count, s_cls_runs, s_cls_a, s_cls_b,
            s_cls_b3, s_cls_b4, s_cls_other, s_wild_checks, s_wild_hits,
            s_segrec, s_segshad, s_segtrunc, s_segloc, s_segword,
-           s_segbeyond, s_segclean);
+           s_segbeyond, s_segclean, s_qgen);
     /* Sequenced, not nested in one call: reading pok_b in the same argument
      * list as ka_pool_ok_rejects(&pok_b) has unspecified evaluation order. */
     pok_n = ka_pool_ok_rejects(&pok_b);
@@ -1342,6 +1410,17 @@ void ka_pool_q_free_entry(uint32_t idx, uint32_t block) {
                 if (!(hs & 1u)) {
                     r->state = PQ_REC_REUSED;
                     s_qreuse++;
+                    /* Reuse generation: the block is live at its second free,
+                     * so it was allocated after the recorded free even if the
+                     * alloc hook never saw that allocation. `aseq` is the map
+                     * epoch the free just retired (0 = a further map miss),
+                     * and regen is what a later judge line reads. */
+                    pq_bump(&r->regen);
+                    pq_bump(&s_qgen);
+                    r->raseq = c.aseq;
+                    r->ratid = c.atid;
+                    r->raret = c.aret;
+                    r->rasp = c.asp;
                 } else {
                     s_double++;
                     if (s_logged < PQ_LOG_CAP) {
@@ -1409,6 +1488,7 @@ void ka_pool_q_free_done(void) {
     r.atid = c.atid;
     r.aret = c.aret;
     r.asp = c.asp;
+    r.aseq = c.aseq;
     r.sum = pq_sum(c.block, size);
     r.tail[0] = pq_word(c.block + size - 4u);
     r.tail[1] = pq_word(c.block + size - 8u);
@@ -1453,21 +1533,36 @@ void ka_pool_q_free_done(void) {
 /* Called at the allocator's LeaveCriticalSection (sub_00829000, block in EDI):
  * record the allocation call site and retire a matching quarantine record. */
 void ka_pool_q_alloc(uint32_t block) {
+    pq_rec *hit = NULL;
     uint32_t i;
     pw_alloc(block);
     if (!pq_on()) return;
     if (!pq_readable(block - 8u, 12u)) return;
     pq_amap_put(block);
+    /* Reuse generation: this is the only place the *site* of the allocation
+     * that takes a quarantined block is still known (tid, [ebp+4], esp), so it
+     * is stored on the record even after the record has been retired as
+     * REUSED - that is what lets a later catch line say "allocated after the
+     * free" instead of leaving atid=0 ambiguous. Newest record wins: a block
+     * can be freed, reused and freed again while both records sit on the
+     * ring, and the newest one is the generation currently in use. */
     for (i = 0; i < PQ_RING; i++) {
         pq_rec *r = &s_ring[i];
-        if (r->seq && r->state == PQ_REC_FREE && r->block == block) {
-            r->state = PQ_REC_REUSED;
-            r->atid = ka_guest_tid();
-            r->aret = pq_word(g_ebp + 4u);
-            s_qreuse++;
-            break;
-        }
+        if (r->seq && r->block == block && (!hit || r->seq > hit->seq)) hit = r;
     }
+    if (!hit) return;
+    if (hit->state == PQ_REC_FREE) {
+        hit->state = PQ_REC_REUSED;
+        hit->atid = ka_guest_tid();
+        hit->aret = pq_word(g_ebp + 4u);
+        s_qreuse++;
+        pq_bump(&s_qgen);
+    }
+    pq_bump(&hit->regen);
+    hit->raseq = s_aseq;
+    hit->ratid = ka_guest_tid();
+    hit->raret = pq_word(g_ebp + 4u);
+    hit->rasp = g_esp;
 }
 
 /* ---- crash dump --------------------------------------------------------- */
@@ -1486,13 +1581,13 @@ void ka_pool_q_dump(const char *why) {
             "live_tail=%u rec=%u merged=%u reuse=%u stale=%u ver_ok=%u "
             "ver_bad=%u double=%u ring=%u seq=%u class=%u(a=%u b=%u b3=%u "
             "b4=%u other=%u) wild=%u/%u seg=%u(shad=%u trunc=%u loc=%u "
-            "word=%u beyond=%u clean=%u)\n",
+            "word=%u beyond=%u clean=%u rgen=%u)\n",
             why ? why : "?", s_frees, s_bit1, s_bit1_prev0, s_bit1_bad,
             s_live_tail, s_rec, s_merged, s_qreuse, s_qstale, s_qok, s_qbad,
             s_double, s_count, s_seq, s_cls_runs, s_cls_a, s_cls_b, s_cls_b3,
             s_cls_b4, s_cls_other, s_wild_checks, s_wild_hits,
             s_segrec, s_segshad, s_segtrunc, s_segloc, s_segword,
-            s_segbeyond, s_segclean);
+            s_segbeyond, s_segclean, s_qgen);
     {
         char line[400];
         int len = snprintf(line, sizeof line, "[poolq] per-pool frees:");
@@ -1523,9 +1618,11 @@ void ka_pool_q_dump(const char *why) {
         pq_rec *r = &s_ring[(s_pos - n + i) % PQ_RING];
         if (!r->seq) continue;
         pq_line("[poolq] tail #%u blk=%08X sz=%u hdr=%08X st=%u next=%08X "
-                "nprev=%08X ftid=%u fret=%08X atid=%u seq=%u\n",
+                "nprev=%08X ftid=%u fret=%08X atid=%u aseq=%u regen=%u "
+                "seq=%u\n",
                 (s_seq - r->seq) + 1u, r->block, r->size, r->hsize, r->state,
-                r->next, r->nprev, r->ftid, r->fret, r->atid, r->seq);
+                r->next, r->nprev, r->ftid, r->fret, r->atid, r->aseq,
+                r->regen, r->seq);
     }
     if (s_pw == 1) {
         char pwbuf[256];
