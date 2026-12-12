@@ -8502,3 +8502,157 @@ Budget: **4 device runs** (`c0b`, `s1`-`s3`; cap 4, all spent), **0 builds**
 (banked tip artifact reused, freshness shown above), **1 commit** (this record),
 0 Windows game runs. Props reset and verified 0/0/30; no process left running.
 
+## 2026-12-12 (pool-determinism session) - the victim class does NOT reproduce in this batch: two queue soaks, 162,421 frees, 24 intact-at-eviction checks, 0 VICTIM / 0 OFFSET; one soak is the longest clean run yet (131,072 frees, 83,494 judged evictions) and the other crashes at a NEW site (0x007778A0) with a clean ring
+
+Session scope: the owner's determinism repeat with **no code change**. HEAD
+`8dcc29a` by subject ("docs: record the soak reproduction of the victim class
+(2 of 3 queue soaks, one at eviction), the c0 re-pass and the two new crash
+sites"), tree clean, `main...origin/main` 0/0; `stage1-poolprobe` (`5455ad8`)
+read-only, never merged. Ticket HELD, guard OFF, queue armed only as this
+batch's fault regime (the shipping default stays `waitq=0`), no relift, no
+pcrecomp/DXVK change, **0 code changes**. Device present before every run; no
+serial in this record.
+
+### STEP 0 - no build, no reinstall (freshness proven, not assumed)
+
+The installed artifact is the banked tip: device `base.apk` md5
+`9330df8d3d3dead93aa7ddb69112ac1e` equals
+`android\app\build\outputs\apk\debug\app-debug.apk` md5, and
+`lastUpdateTime` is 2026-12-12 18:22 (the 2026-12-12 long-soak session's
+install). Every launch of this batch logged `guest: entry 0x0077C3B7,
+dispatch 37327 functions`, never `guest: STUB`. Props were read back as
+0/0/30 before the batch.
+
+One launch is disclosed and not counted as a run: the first c0 was started
+through the heavy-claim wrapper, which detached the job, so the driver died at
+~25 s with no artifacts while the app kept running; the app was force-stopped
+and the c0 was re-launched directly. No data from it is used.
+
+### STEP 0 - c0 short control (run `c0c`, 183 s, `waitq=0` poll, `poolq=1`, `poolwatch=0`, fps 30)
+
+Title 40 s, main menu 72 s, Story submenu 76 s, Continue, HUD 112 s, 70 s of
+play, alive at 183 s, force-stopped.
+
+| check | value |
+|---|---|
+| `[poolq] VICTIM` / `OFFSET` / `DOUBLE` | **0 / 0 / 0** |
+| last stats (12,288) | `frees=12288 bit1=3790 bit1_prev0=0 bit1_bad=0 live_tail=633 rec=8498 merged=3789 reuse=8207 stale=51 ver_ok=1 ver_bad=0 double=0 ring=4096 class=0(a=0 b=0 b3=0 b4=0 other=0) wild=0/0 seg=12287(shad=9875 trunc=777 loc=0 word=0 beyond=0 clean=0)` |
+| `[poolq] rejects` | `pool_ok=307/0 slot=377732/0 guard=0/0` (band/total; **band 0**) |
+| regime | `[waitq] mode=1ms poll (debug.korra.waitq=0)`, `[pw] state watch=0` |
+| saves | `GameData.dat` **7,856 B** (rewritten 19:32 by the Continue load), `SystemData.dat` **16 B** |
+| Hw voice | `[xa2] cb tick(1): credits=4 qcount=3 end=1` (12-line cap), fed |
+| exit | `reason=10 (USER REQUESTED) subreason=21 (FORCE STOP) status=0` |
+| HUD window 112-186 s | dt **102.0 ms** (n=71), present 1.7, sleep 50.9, lock 43.1, calls 7,602/f |
+| artifacts | `logs/c0c_log.txt`, `c0c_perf.txt`, `c0c_route_drive.txt`, `c0c_exit-info.txt` |
+
+### STEP 1 - two queue-regime soaks (`waitq=1 poolq=1 poolwatch=1 perf=1 fps=30`, read back)
+
+Props read back before launch: `waitq=1 poolq=1 poolwatch=1 poolwild=0
+poolclass=0 poolguard=0 fps=30`; `perf`/`memtrace` set by the driver and printed
+in each route log. Route every run: OCR Continue from the title (HUD = "Light
+Attack / Heavy Attack / Jump"), then held-gesture play.
+
+| run | scene | frees | VICTIM / OFFSET / DOUBLE | rejects band | exit |
+|---|---|---|---|---|---|
+| `s4` | HUD 98 s, **582 s play**, alive 679 s | **131,072** (last stats) | **0 / 0 / 0** | 0 | `reason=10 subreason=21` |
+| `s5` | HUD 102 s, crash 215 s (113 s play) | **31,349** (dump) | **0 / 0 / 0** | 0 | `reason=2 status=11` |
+
+Denominators, horizon and instrument counters:
+
+- `s4`: `ver_ok=18 ver_bad=0`, `rec=87590 ring=4096` -> **83,494 evictions**,
+  `seg=131071(shad=102945 trunc=6849 loc=0 word=0 beyond=0 clean=0)`;
+  per-pool not printed (no dump, force-stop); `[poolq] rejects
+  pool_ok=307/0 slot=2943991/0 guard=0/0`, band 0; `[pw] stats watch=1
+  arms=17899 hits=0 hitrep=218 post=84 neigh=337242 allocw=6817 alloc=14984
+  refree=0 pages=6 pend=1 wins=226149 winmax_us=7065 logged=12`;
+  `[waitq] waits=3051445 woke=2177028 spurious=0 timeouts=0 fail=0 peak=1
+  wake_max=18554us`; HUD window dt **64.1 ms** (n=565), present 0.8, sleep 0.3,
+  lock 2.3, calls 6,717/f; saves 7,856/16 B (19:38), Hw fed (`credits=4`).
+- `s5`: `ver_ok=6 ver_bad=0`, `rec=20301 ring=4096` -> **16,205 evictions**,
+  `seg=31349(shad=24378 trunc=1797 loc=0 word=0 beyond=0 clean=0)`; per-pool
+  `0:15 3:22299 4:9035`; `[pw] stats watch=1 arms=3521 hits=0 hitrep=57 post=29
+  neigh=70672 allocw=1284 alloc=2877 refree=0 pages=6`; `[waitq] waits=800533
+  woke=573480 spurious=0 timeouts=0 fail=0 peak=1 wake_max=12160us`; HUD window
+  dt **60.0 ms** (n=112); saves 7,856/16 B (19:51), Hw fed (`credits=4`).
+
+No `[poolq] VICTIM`, `[poolq] OFFSET` or `[poolq] DOUBLE` line exists in either
+soak's log (the only "double" matches are `double=0` in the stats headers). The
+queue's own accounting is clean in both: `spurious=0 timeouts=0 fail=0` over
+3,051,445 + 800,533 waits, so the regime did not lose or fabricate a wait.
+
+### STEP 2 - the one crash of this batch (new site, no victim attached)
+
+```
+[crash] signal 11 code=2 addr=0x6d9af4c525 guest_func=0x007778A0 esp=0xC07FFE2C ebp=0xC07FFE38 eax=0x05059515 ecx=0x20026F30 edx=0x00000003 ebx=0x05059515 esi=0x2A6268A0 edi=0x00E4D064
+[crash] pc=0x6EA368BB04 off=0x427AB04 lr=0x6EA368B944 sp=0x6D8823B7A0 fp=0x6D8823B7A0
+```
+
+`work/catalog.json` puts `0x007778A0` at the start of `sub_007778A0`
+(0x7778A0..0x7778A1F, 383 bytes, calls `0x752140` and `0x777A20`). It is **not**
+in the crash ledger (`0x00852AD0`, `0x008297E0`, `0x00829560`, `0x00829880`,
+`0x008AF460`), so the queue regime now has four distinct fault sites across
+five soaks. The s5 ring pass was clean at the crash (`dump ... ver_ok=6
+ver_bad=0`), so unlike `s2` this death carries **no** caught victim: it is a
+crash in the regime without the write that the quarantine judges.
+
+One datum for the reuse-generation question: s5's dump tails print
+`atid=4109` for the newest records (e.g. `tail #29 blk=221EFBCC sz=104 ...
+ftid=4109 ... atid=4109 seq=31321`), while all four catches (`b5`, `b6`, `s2`,
+`s3`) print `atid=0`. The allocate-side map is therefore populated in general;
+`atid=0` on a catch is specific to those blocks, not a build-wide hole.
+
+### STEP 3 - proof ladder and the denominator that decides the verdict
+
+1. `c0c` line: 12,288 frees, 0/0/0, rejects band 0, saves 7,856/16 B, Hw fed,
+   `reason=10` - clean, and it is a poll control (`waitq=0`, watch off).
+2. Run table with horizons: `s4` 131,072 frees / 83,494 evictions / 18 content
+   checks; `s5` 31,349 frees / 16,205 evictions / 6 content checks.
+3. Catch lines: **none**. Not reproduced for this batch, with the arithmetic:
+   - this batch: 162,421 frees, 24 intact-at-eviction checks, 0 bad;
+   - the 2026-12-12 long-soak batch: 200,853 frees, 38 checks, 2 bad
+     (`s2` seq 69273, `s3` seq 11219);
+   - cumulative on this build: **363,274 frees, 62 checks, 2 hits** = 1 hit in
+     31 checks (3.2 %; 95 % interval by the rule of three on 62: **0.4-11.2 %**)
+     and 2 in 363,274 frees = **5.5e-6 per free**.
+   - determinism is therefore 2 of 5 queue soaks catching anything (prior batch
+     2/3, this batch 0/2) and 3 of 5 crashing (prior `s1`/`s2`, now `s5`).
+     `s4` is the longest clean soak on this build so far (131,072 frees, 24,576
+     beyond the previous longest clean soak at 106,496) and it is a stronger
+     null than the previous batch's single clean run: at the earlier 1-in-19
+     rate a 24-check clean batch has probability 0.27, so this batch is
+     consistent with the prior rate and does not by itself lower it.
+   - the 19,500-content-check target remains out of reach: at the measured
+     ~1 intact check per 5,300-6,800 frees it needs ~100-130 M frees
+     (~150-200 h at this batch's 146-193 frees/s), which is why the bound is
+     stated in frees and evictions, not in checks.
+4. `exit-info` / saves / Hw / props: `s4` reason=10 subreason=21 status=0, `s5`
+   reason=2 status=11; `GameData.dat` 7,856 B and `SystemData.dat` 16 B intact
+   after every load; Hw voice fed in all three runs; props reset and verified
+   0/0/0/0/0/0/0/0/30 with no process left (`pidof` empty).
+
+Verdict: the class did **not** fire in 162,421 frees of the same regime that
+fired twice in the previous batch. That is not a refutation (both batches are
+inside the same 0.4-11.2 % interval) and not a fix (nothing changed between
+them); it is the honest determinism answer for this build: **2 of 5 soaks**.
+
+### Not done / not proven (explicit)
+
+- The writer PC (the store that lands the float vector in a freed payload).
+  `poolwatch=1` was armed in both soaks: 21,420 arms, **0 `[pw] HIT`**, 113
+  POST, re-protect gaps up to 7.1 ms - consistent with the 2026-12-08 bound,
+  and still not the writer.
+- Reuse generation: no new `atid`/`astack` beyond the `atid=4109` tail datum
+  above; no allocation-site identity for a caught block, because nothing was
+  caught.
+- Determinism beyond 5 soaks. The batch cannot separate "the class is rarer on
+  this build" from "the previous 2/3 was luck"; both fit one interval.
+- `s5`'s crash cause (`sub_007778A0`, `eax=ebx=0x05059515`, `edx=3`,
+  `addr=0x6d9af4c525`) is recorded, not diagnosed - no ring victim accompanies
+  it, and it is a new site.
+- No fix (by design), no queue shipping, no guard work, no M3/M4/M5 tick.
+
+Budget: **3 device runs** (`c0c`, `s4`, `s5`; cap 3, all spent) plus **one
+aborted launch** disclosed above, **0 builds** (cap 1; banked tip artifact
+reused with md5 equality), **1 commit** (this record; cap 1), 0 Windows game
+runs.
+
