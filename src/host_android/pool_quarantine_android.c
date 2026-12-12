@@ -54,7 +54,8 @@
  *     argument is compared with each record's still-free payload range
  *     [block, block+size). A block strictly inside one is an interior/reuse
  *     pointer freed as if it were a chunk start; the record is confirmed live
- *     (bit 0 set, size unchanged) before one [poolq] BADARG line is printed
+ *     (header free with the recorded size, next chunk's prev == this chunk with
+ *     its prev-free bit set) before one [poolq] BADARG line is printed
  *     with the containing block/size/seq, the caller ([ebp+4]), the two frames
  *     above it, and the tid. Read-only, never withholds the free; the stats
  *     line carries `badarg=hits/checks`.
@@ -1362,9 +1363,10 @@ void ka_pool_classify_locked(void) {
  * exactly the shape that puts a wild size/prev into the tree. The test is cheap
  * and read-only: the incoming block is compared arithmetically with every
  * quarantined record's still-free payload range [block, block+size); a range hit
- * is then confirmed against the live header (bit 0 still set, size unchanged),
- * so a legitimately split/coalesced chunk whose record has not been retired yet
- * is not reported. No guest memory is written and the free is never withheld.
+ * is then confirmed live exactly as pq_verify_rec does (header free with the
+ * recorded size, next chunk's prev == this chunk and its prev-free bit set), so
+ * a split/coalesced chunk whose record has not been retired yet is not reported.
+ * No guest memory is written and the free is never withheld.
  * One [poolq] BADARG line per new tuple, capped by the shared log budget; the
  * counters are uncapped, so a clean run still states hits over checks. */
 static void pq_badarg(uint32_t block) {
@@ -1378,11 +1380,19 @@ static void pq_badarg(uint32_t block) {
         if (block <= r->block || r->size == 0u) continue;
         if ((block - r->block) >= r->size) continue;   /* not interior */
         /* The record is only "live" if its chunk is still the same free chunk:
-         * a split or coalesce changes the header size, and an allocation clears
-         * bit 0. Either disagreement means a stale range, not an interior free. */
+         * the header must still say free with the recorded size, and the next
+         * chunk must still point back at it and believe it free. The chain test
+         * is not optional: a backward coalesce absorbs this chunk into its
+         * predecessor and leaves the old header bytes untouched (still bit 0
+         * set, still the old size), so a header-only test reports every later
+         * free of a sub-block of that absorbed range - the first s1 soak
+         * printed 1,079 such false hits (one stale seq hit at +44/+108/+172/
+         * +236 of a 276 B range, i.e. 64 B objects carved out of it). */
         if (!pq_readable(r->chunk + 4u, 4u)) continue;
         hs = MEM32(r->chunk + 4u);
         if (!(hs & 1u) || (hs & ~3u) != r->size) continue;
+        if (!pq_readable(r->next, 8u)) continue;
+        if (pq_word(r->next) != r->chunk || !(pq_word(r->next + 4u) & 2u)) continue;
         if (block == s_badarg_blk && r->block == s_badarg_in &&
             r->seq == s_badarg_seq) return;            /* already reported */
         s_badarg_blk = block;

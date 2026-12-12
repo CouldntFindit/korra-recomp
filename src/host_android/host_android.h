@@ -85,8 +85,11 @@ void      ka_pool_guard_free(uint32_t pool_index, uint32_t block);
  * that lands strictly inside one names a bad argument (a stale interior/reuse
  * pointer read as a chunk header) and prints one [poolq] BADARG line with the
  * containing record, the caller ([ebp+4]), the two frames above it and the tid.
- * Read-only, never withholds the free, and reports badarg=hits/checks on the
- * stats line so a clean run carries its denominator. */
+ * "Live" means the record still passes the neighbour test: header free with the
+ * recorded size, next chunk's prev == this chunk and its prev-free bit set, so a
+ * chunk absorbed by a backward coalesce (whose old header bytes still read free)
+ * is not reported. Read-only, never withholds the free, and reports
+ * badarg=hits/checks on the stats line so a clean run carries its denominator. */
 void      ka_pool_q_free_entry(uint32_t pool_index, uint32_t block);
 void      ka_pool_q_free_done(void);          /* at the free's LeaveCS */
 void      ka_pool_q_alloc(uint32_t block);    /* at sub_00829000's LeaveCS */
