@@ -8341,3 +8341,164 @@ Budget: 6 device runs (`c0`, `w1`-`w5`; cap 8, 2 unspent), **5 Android builds**
 over the 3-build cap, both instrument-defect rebuilds, disclosed), 2 commits
 (instrument + this record), 0 Windows game runs. Props reset to 0/0/30.
 
+## 2026-12-12 (pool-long-soak session) - Reproduced: the victim class fires twice in a 200,853-free queue soak on the fixed tip - once at eviction (new horizon) and once in the crash pass - both pool 3 / off 8 like b5/b6; c0 re-passes; the queue regime still crashes 2 of 3 soaks, at two sites that are new to the crash ledger
+
+Session scope: the owner's STEP 0-3 soak past the eviction horizon. HEAD
+`00dd703` by subject ("docs: record the c0 pass, the unavailable single-step and
+perf routes, and the page-watch result"), tree clean, `main...origin/main` 0/0;
+`stage1-poolprobe` (`5455ad8`) read-only, never merged. Ticket HELD, guard OFF,
+queue armed ONLY as this soak's fault regime (the shipping default stays
+`waitq=0`), no relift, no pcrecomp/DXVK change, **0 code changes**. Device
+present before every run; no serial in this record.
+
+No build: the banked artifact is the tip - `android\app\build\outputs\apk\debug\app-debug.apk`
+is 2026-12-08 02:45:03 while `src/host_android/pool_quarantine_android.c` is
+02:44:32 (the two later commits are that instrument's own commit and the docs
+record), so the APK already contains the page-watch source and was installed
+with `adb install -r`. Every launch logged `guest: entry 0x0077C3B7, dispatch
+37327 functions`, never `guest: STUB`.
+
+Route for every run: OCR Continue from the title (HUD = "Light Attack / Heavy
+Attack / Jump"), then held-gesture play. Props read back before each launch and
+reset to 0/0/0/0/0/0/0/0/30 after (verified: poolq/waitq/poolwild/poolwatch/
+poolclass/poolguard/perf/memtrace 0, fps 30, process stopped).
+
+### STEP 0 - c0 short control on the fixed tip (run `c0b`, 184 s, poll `waitq=0`)
+
+Title 41 s, notices, Story submenu 79 s, Continue, HUD 113 s, 70 s of play,
+alive at 184 s, force-stopped.
+
+| check | value |
+|---|---|
+| `[poolq] VICTIM` / `OFFSET` / `DOUBLE` | **0 / 0 / 0** |
+| last stats | `frees=16384 bit1=5227 bit1_prev0=0 bit1_bad=0 live_tail=746 rec=11156 merged=5227 reuse=10839 stale=62 ver_ok=1 ver_bad=0 double=0 ring=4096 wild=0/0 seg=16383(shad=13159 trunc=893 loc=0 word=0 beyond=0 clean=0)` |
+| `[poolq] rejects` | `pool_ok=307/0 slot=441359/0 guard=0/0` (band/total; **band 0**) |
+| saves | `GameData.dat` **7,856 B** (rewritten 18:24 by the load), `SystemData.dat` **16 B** |
+| Hw voice | `[xa2] cb tick(1): credits=4 qcount=3 end=0/1` (12-line cap), fed |
+| exit | `reason=10 (USER REQUESTED) subreason=21 (FORCE STOP)` |
+| HUD window (115-183 s) | dt **89.9 ms** (n=66), present 1.20 ms, sleep 53.2, lock 30.6, calls 7,182/f |
+| artifacts | `logs/c0b_log.txt`, `c0b_perf.txt`, `c0b_route_drive.txt`, `c0b_exit-info.txt` |
+
+The fixed instrument is clean on the fixed build again; the control did not
+crash, so the soak's crashes are regime-dependent, not build-dependent.
+
+### STEP 1 - queue-regime soaks (`waitq=1`, `poolq=1`, `perf=1`, `fps=30`)
+
+| run | scene | frees | VICTIM / OFFSET / DOUBLE | rejects band | exit |
+|---|---|---|---|---|---|
+| `s1` | HUD 110 s, 82 s play, died 208 s | **24,537** (dump) | 0 / 0 / 0 | 0 | `reason=2 status=11` |
+| `s2` | HUD 93 s, 292 s play, died 388 s | **69,820** (dump) | **1 / 1 / 0** (crash pass) | 0 | `reason=2 status=11` |
+| `s3` | HUD 111 s, 562 s play, alive 673 s | **106,496** (last stats) | **1 / 1 / 0** (eviction) | 0 | `reason=10 subreason=21` |
+
+Denominators and regime evidence:
+
+- `s1`: `bit1=8617 rec=15920 merged=8617 reuse=15543 stale=93 ver_ok=6
+  ver_bad=0 seg=24537(shad=19215 trunc=1375 loc=0 word=0)`; per-pool
+  `0:12 3:17814 4:6711`; `[waitq] mode=queue`, spurious 0, timeouts 0, fail 0.
+- `s2`: header `frees=69820 bit1=25006 rec=44814 merged=25006 reuse=44336
+  stale=267 ver_ok=8 ver_bad=0 seg=69820(shad=54530 trunc=3771 loc=0 word=0)`;
+  per-pool `0:24 3:49812 4:19984`; `[waitq] waits=1618943 woke=1152069
+  spurious=0 timeouts=0 fail=0 peak=1 wake_max=18249us`.
+- `s3`: `frees=106496 bit1=36299 rec=70196 merged=36299 reuse=69586 stale=420
+  ver_ok=22 ver_bad=1 seg=106495(shad=83349 trunc=5597 loc=1 word=1)`;
+  `[waitq] waits=2529457 ... spurious=0 timeouts=0 fail=0 peak=1 wake_max=22601us`;
+  rejects `pool_ok=307/0 slot=1625806/0 guard=0/0`, band 0; saves 7,856/16 B,
+  Hw fed (`cb tick credits=4`), HUD window dt **79.8 ms** (n=537).
+- HUD-window dt: poll `c0b` 89.9 ms; queue `s1` 75.5 ms (n=87), `s2` 65.1 ms
+  (n=282), `s3` 79.8 ms - the queue is faster again, high variance, not a
+  shipping argument.
+
+The two catches, verbatim:
+
+```
+[poolq] VICTIM crash blk=221F157C chunk=221F1574 sz=44 pool=21EE7188 next=221F15A4 nprev=221F1574 nsize=0000000E hdr=0000002D tail0=221F1574 was=221F1574 mutation=payload ftid=4109 fstack=2247B950/2247BD30/00000000 atid=0 astack=00000000/00000000/00000000 seq=69273
+[poolq] OFFSET crash seq=69273 blk=221F157C sz=44 idx=3 kind=word off=8 old=BDEEDF21 new=3F800000 n=8 ftid=4109 fret=DEAD0000 from=- atid=0
+[poolq] VICTIM evict blk=221F1EB4 chunk=221F1EAC sz=64 pool=21EE7188 next=221F1EF0 nprev=221F1EAC nsize=00000026 hdr=00000041 tail0=221F1EAC was=221F1EAC mutation=payload ftid=4109 fstack=22120B7C/00000000/221EF808 atid=0 astack=00000000/00000000/00000000 seq=11219
+[poolq] OFFSET evict seq=11219 blk=221F1EB4 sz=64 idx=3 kind=word off=8 old=057AAEA1 new=0101C100 n=11 ftid=4109 fret=DEAD0000 from=- atid=0
+```
+
+Read against b5/b6: same `idx=3`, same `pool=21EE7188`, same `off=8`, same
+`ftid=4109`, same `atid=0`, `mutation=payload` with the tail word intact - so
+the class is the 2026-12-04 one, not a new one. Differences worth keeping: the
+new values are `3F800000` (1.0f) with 8 words changed and `0101C100` with 11
+words changed (b5 was 6 words, b6 5), i.e. whole float vectors land on the freed
+payload, and `s3`'s judgement is an **eviction**, 4,096 pushes after the free,
+which is the reading the 2026-12-08 re-read could not obtain.
+
+### STEP 2 - do the counters ride along in the dump?
+
+Yes, and the hand-off's "known gap" does not apply to this build: the crash
+dump line prints `frees/bit1/bit1_prev0/bit1_bad/live_tail/rec/merged/reuse/
+stale/ver_ok/ver_bad/double/ring/seq/class/wild/seg(shad/trunc/loc/word/beyond/
+clean)` and a per-pool line, so `s1`'s and `s2`'s totals above are the dump's
+own numbers. The OS `exit-info` (reason/status) carries no counters - that is
+the only gap, and it needs no dump code. Nothing was added (`0 code changes`).
+
+One ordering caveat: the dump prints its header **before** the ring pass, so
+`s2`'s header says `ver_ok=8 ver_bad=0` and the `VICTIM` line follows it; the
+header is not a contradiction of the catch. `s2`'s victim was 547 frees (~3 s)
+old at the crash, `s3`'s was judged at its 4,096-free eviction.
+
+### STEP 3 - the ladder, and the horizon math
+
+1. `c0b` line: 16,384 frees, 0/0/0, rejects band 0, saves/Hw/reason=10 - clean
+   (above).
+2. Soak totals: **200,853 frees** recorded over the three runs; evictions
+   (`rec - ring`) 11,824 + 40,718 + 66,100 = **118,642**; content checks
+   (still free + same size + head + neighbour free at judgement) 6 + 8 + 22
+   clean and 1 + 1 bad = **38 checks, 2 hits** (~1 in 19, 5 %; 95 % interval by
+   the rule of three on 38: 0.7-15 %). Per free: 2 in 200,853 = 1.0e-5.
+3. Exit/saves/Hw: `s1`/`s2` `reason=2 status=11`, `s3` `reason=10 subreason=21`;
+   saves 7,856/16 B intact after every load; Hw fed in all four runs.
+4. Verdict: **Reproduced** - `s3` seq 11219 blk 221F1EB4 sz 64 idx 3 off 8
+   old 057AAEA1 new 0101C100 n 11 ftid 4109 atid 0 (eviction), and `s2`
+   seq 69273 blk 221F157C sz 44 idx 3 off 8 old BDEEDF21 new 3F800000 n 8
+   ftid 4109 atid 0 (crash pass). Not "at N with a bound": the catch is real,
+   twice, in the class b5/b6 named.
+
+Horizon math, stated so the number cannot be misread: the quarantine judges a
+record 4,096 pushes after its free (~23 s at the soak's 90-180 frees/s), and
+only a chunk that is *still free, same size, still head, neighbour-free* then
+can be content-checked - everything else is a legitimate REUSE/STALE verdict
+(`reuse` 15,543/44,336/69,586 against `ver_ok` 6/8/22). That is why 200,853
+frees buy ~38 content checks: the old b5 report's "1 victim in a ~13.5k-free
+run" is not a rate per free, it is 1 hit in the handful of intact-at-eviction
+opportunities such a run contains. The >= 19,500 "judged" target is therefore
+met twice over in the only denominators that grow with run length (frees,
+evictions) and is **not** reachable as content checks by any soak of this
+length: 19,500 content checks at ~1 per 3,000 frees is ~58 M frees (~135 h at
+this device's rate). The eviction path firing at `s3` seq 11219 also settles the
+2026-12-08 re-read's open point: the class *is* re-observable at eviction on the
+fixed build, not only at the crash pass.
+
+### The two crashes (recorded, not diagnosed in this task)
+
+- `s1`: `signal 11 code=2 addr=0x6d9623802e guest_func=0x00852AD0`, `edi=0x221F03A8`
+  (pool-3 block range), `frees=24537`, ring pass clean. `0x00852AD0` is not in
+  the crash ledger (which had `0x00829560`, `0x00829880`, `0x008AF460`).
+- `s2`: `signal 11 code=2 addr=0x6e51f7e259 guest_func=0x008297E0`,
+  `eax=ebx=0xBD40025D`, `edi=0x21EE71D0` - inside the pool free/coalesce block
+  (`0x00828D80` free, `0x00829000` alloc, `0x00829880` coalesce), i.e. the
+  free path consumed a corrupt size/handle in the same run whose ring held a
+  victim. `0x008297E0` is the best candidate for "the writer or its first
+  victim-client" and is the next probe target.
+- The poll control `c0b` and the 562 s queue run `s3` did not crash, so 2 of 3
+  queue soaks died; that matches the queue's historical 2/5 fault rate and does
+  not change the queue's status (stays OUT, diagnostic only).
+
+### Not done / not proven (explicit)
+
+- The writer PC (instruction that stores the float vector into a freed payload)
+  and the `fstack` frames (only the free-time `fstack` + `fret=DEAD0000` exist).
+- Reuse-generation data: all four catches (`b5` 13172, `b6` 6151, `s2` 69273,
+  `s3` 11219) carry `atid=0`, i.e. the allocation site was never in the
+  quarantine's map for these blocks - `atid`/`astack` remain lossy.
+- Determinism: 1 catch at eviction, 1 at the crash pass, 1 run with none, so
+  the repeatability is 2/3 runs in this batch (n=3, not a rate).
+- No fix (by design), no queue shipping, no guard work, no M3/M4/M5 tick, no
+  HOME->resume/lifecycle beyond the saves/Hw spot reads in the table.
+
+Budget: **4 device runs** (`c0b`, `s1`-`s3`; cap 4, all spent), **0 builds**
+(banked tip artifact reused, freshness shown above), **1 commit** (this record),
+0 Windows game runs. Props reset and verified 0/0/30; no process left running.
+
