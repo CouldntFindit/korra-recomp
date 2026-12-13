@@ -514,11 +514,18 @@ static void k_LeaveCriticalSection(void) {
     /* The pool allocator and the pool free both release their lock as the
      * last action of the lifted function, with the block still in EDI (alloc)
      * or its own frame (free); these are the host-visible return points the
-     * quarantine instrument needs (default off). */
-    if (g_cur_func == 0x00829000u)
+     * quarantine instrument needs (default off). 0x00828FA0 is the pool free's
+     * third caller (T1 site FA): same live EDI block, role unconfirmed, so its
+     * line is log-only and must not feed the alloc bookkeeping. Declared here
+     * because host_android.h is comment-only in this commit. */
+    if (g_cur_func == 0x00829000u) {
         ka_pool_q_alloc(g_edi);
-    else if (g_cur_func == 0x00828D80u)
+    } else if (g_cur_func == 0x00828FA0u) {
+        extern void ka_pool_q_alloc_fa(uint32_t block);
+        ka_pool_q_alloc_fa(g_edi);
+    } else if (g_cur_func == 0x00828D80u) {
         ka_pool_q_free_done();
+    }
     pthread_mutex_t *m = cs_of(A32(0));
     if (m) pthread_mutex_unlock(m);
     RETV(1);

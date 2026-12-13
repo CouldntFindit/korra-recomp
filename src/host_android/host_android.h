@@ -89,10 +89,35 @@ void      ka_pool_guard_free(uint32_t pool_index, uint32_t block);
  * recorded size, next chunk's prev == this chunk and its prev-free bit set, so a
  * chunk absorbed by a backward coalesce (whose old header bytes still read free)
  * is not reported. Read-only, never withholds the free, and reports
- * badarg=hits/checks on the stats line so a clean run carries its denominator. */
+ * badarg=hits/checks on the stats line so a clean run carries its denominator.
+ *
+ * 2026-12-13: the dispatch-layer capture (T1). The *caller* of the pool free is
+ * unreachable here - a lifted call pushes the DEAD0000 dummy return, 0x00828D80
+ * emits no native32/RECOMP_HOOK site, and the block/pool pair is already in the
+ * guest frame at the free's own EnterCriticalSection - so the capture is the
+ * argument itself, not a new hook. With debug.korra.poolq=1 every free prints one
+ * [poolq] ENTRY free line at that EnterCS with blk/idx/size (size = [block-4] &
+ * ~3, bit-identical to sub_008297E0) and the interior test's verdict for the same
+ * block (inside/seq/gen, 0/0/- when no quarantined record covers it), stamped
+ * with the free-event ordinal `fseq`. The record that free pushes at its LeaveCS
+ * carries the same fseq and prints it on every line that names it (VICTIM,
+ * OFFSET, DOUBLE first/second, the dump's tail), so blk+tid+fseq joins the
+ * pre-body value to the post-body record with no caller identity. The allocator's
+ * LeaveCS prints [poolq] ENTRY alloc with the fseq of the record its block
+ * retires (0 = none), and the pool free's third caller (0x00828FA0) prints a
+ * log-only [poolq] SITE_FA line: its role is unconfirmed, so it never touches the
+ * alloc map or the ring. All three lines are bounded by PQ_LOG_CAP through their
+ * own budgets (the free line prints for every free, which would otherwise spend
+ * the shared victim budget in under a second) and report logged/seen as
+ * `entry=`, `aent=` and `fa=` on the stats and dump lines. Read-only: the only
+ * guest reads are MEM32(block-4) and the guest frame slot, both behind
+ * pq_readable; no guest write, no withheld free. */
 void      ka_pool_q_free_entry(uint32_t pool_index, uint32_t block);
 void      ka_pool_q_free_done(void);          /* at the free's LeaveCS */
 void      ka_pool_q_alloc(uint32_t block);    /* at sub_00829000's LeaveCS */
+/* ka_pool_q_alloc_fa(block) - site 0x00828FA0's LeaveCS, log-only - is declared
+ * at its single call site (kernel32_android.c) because this header is
+ * comment-only in this commit. */
 void      ka_pool_classify_locked(void);      /* after the free's pool lock */
 void      ka_pool_q_dump(const char *why);    /* crash handler, raw fd */
 void      ka_ring_dump(const char *why);

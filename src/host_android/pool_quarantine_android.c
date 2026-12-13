@@ -59,6 +59,24 @@
  *     with the containing block/size/seq, the caller ([ebp+4]), the two frames
  *     above it, and the tid. Read-only, never withholds the free; the stats
  *     line carries `badarg=hits/checks`.
+ *   - entry-side correlator (2026-12-13, dispatch-layer capture): the *caller*
+ *     of the free is unreachable at this layer - a lifted call pushes the
+ *     DEAD0000 dummy return and 0x00828D80 has no native32/RECOMP_HOOK site, so
+ *     fret/from= stay empty (T1). The block argument, however, is already
+ *     host-visible at the free's own EnterCriticalSection, before the guest
+ *     writes the header, and it is bit-identical to the value the allocator
+ *     inside uses (sub_008297E0: size = [block-4] & ~3). So one [poolq] ENTRY
+ *     free line per free prints blk/idx/size plus the interior test's verdict
+ *     for that same block, stamped with the free-event ordinal `fseq`. The
+ *     record pushed at LeaveCS carries the same fseq and prints it on every
+ *     line that names it (VICTIM/OFFSET/DOUBLE/tail), so blk+tid+fseq joins the
+ *     pre-body value to the post-body record with no caller identity. The alloc
+ *     side prints [poolq] ENTRY alloc with the fseq of the record its block
+ *     retires, and the pool free's third caller (0x00828FA0) gets a log-only
+ *     [poolq] SITE_FA line - its role is unconfirmed, so it must not feed the
+ *     alloc bookkeeping. Both entry lines are bounded by PQ_LOG_CAP through
+ *     their own budgets: the free line prints for every free, which would spend
+ *     the shared victim budget in a fraction of a second.
  *
  * What it deliberately does NOT do: it never prevents the guest allocator from
  * reusing a block (that would need a hook the host does not have - the free is
@@ -155,6 +173,7 @@ enum { PQ_REC_FREE = 1, PQ_REC_REUSED = 2, PQ_REC_STALE = 3, PQ_REC_VICTIM = 4 }
 
 typedef struct {
     uint32_t seq;        /* 0 = empty slot */
+    uint32_t fseq;       /* free ordinal: joins this record to its ENTRY line */
     uint32_t state;      /* PQ_REC_* */
     uint32_t idx;        /* pool index (sub_00828D80 arg0) */
     uint32_t pool;       /* 0xCA1EF0 + idx*0x48 */
@@ -201,6 +220,7 @@ typedef struct {
     int      classified;
     uint32_t idx, block, chunk, pool, region;
     uint32_t ftid, fret, fsp;
+    uint32_t fseq;       /* free-event ordinal taken at the free's EnterCS */
     uint32_t atid, aret, asp, aseq;
     int      have_alloc;
     uint32_t h_prev, h_size;
@@ -214,6 +234,11 @@ static uint32_t s_seq;        /* last allocated sequence */
 static uint32_t s_pos;        /* push ordinal: total records ever pushed */
 static uint32_t s_count;      /* records in the ring */
 static uint32_t s_aseq;
+/* Free-event ordinal: one per free the entry hook sees, taken before the guest
+ * body runs, so it is stamped on the ENTRY line and on the record that free
+ * pushes. It advances even when that record is dropped (merged) - the join is
+ * "which free produced this record", not "which record". */
+static uint32_t s_fe;
 
 static int s_on = -1;         /* debug.korra.poolq, default 0 */
 static int s_pw = -1;         /* debug.korra.poolwatch, default 0 */
@@ -244,6 +269,14 @@ static uint32_t s_qgen;
  * logged tuple is kept so a repeated identical free cannot refill the log. */
 static uint32_t s_badarg_checks, s_badarg_hits;
 static uint32_t s_badarg_blk, s_badarg_in, s_badarg_seq;
+/* Entry correlator (debug.korra.poolq=1): every free prints one ENTRY line and
+ * every hooked allocation one ENTRY alloc line, each with its own PQ_LOG_CAP
+ * budget (`logged`), and the free's third caller (0x00828FA0, site FA) one
+ * SITE_FA line. `seen` is the denominator, so a run whose log budget was spent
+ * says how many frees/allocs it skipped. */
+static uint32_t s_entry_seen, s_entry_logged;
+static uint32_t s_aent_seen, s_aent_logged;
+static uint32_t s_fa_seen, s_fa_logged;
 
 /* Saturating increment: 0xFFFFFFFF stays the ceiling, so a long soak cannot
  * wrap a denominator to a small number. Same shape as the reject counters. */
@@ -470,9 +503,10 @@ static void pq_locate(pq_rec *r, const char *why) {
     if (!r->nseg) {
         if (s_logged < PQ_LOG_CAP) {
             s_logged++;
-            pq_line("[poolq] OFFSET %s seq=%u blk=%08X sz=%u idx=%u kind=noseg "
+            pq_line("[poolq] OFFSET %s seq=%u fseq=%u blk=%08X sz=%u idx=%u "
+                    "kind=noseg "
                     "ftid=%u fret=%08X from=%s atid=%u gen=%s\n",
-                    why ? why : "?", r->seq, r->block, r->size, r->idx,
+                    why ? why : "?", r->seq, r->fseq, r->block, r->size, r->idx,
                     r->ftid, r->fret, r->nffrom ? fb : "-", r->atid, gs);
         }
         return;
@@ -494,10 +528,10 @@ static void pq_locate(pq_rec *r, const char *why) {
             s_segword++;
             if (s_logged < PQ_LOG_CAP) {
                 s_logged++;
-                pq_line("[poolq] OFFSET %s seq=%u blk=%08X sz=%u idx=%u "
+                pq_line("[poolq] OFFSET %s seq=%u fseq=%u blk=%08X sz=%u idx=%u "
                         "kind=word off=%u old=%08X new=%08X n=%u ftid=%u "
                         "fret=%08X from=%s atid=%u gen=%s\n",
-                        why ? why : "?", r->seq, r->block, r->size, r->idx,
+                        why ? why : "?", r->seq, r->fseq, r->block, r->size, r->idx,
                         8u + wfirst * 4u, wold, wnew, nwdiff, r->ftid,
                         r->fret, r->nffrom ? fb : "-", r->atid, gs);
             }
@@ -509,9 +543,9 @@ static void pq_locate(pq_rec *r, const char *why) {
             else s_segclean++;
             if (s_logged < PQ_LOG_CAP) {
                 s_logged++;
-                pq_line("[poolq] OFFSET %s seq=%u blk=%08X sz=%u idx=%u "
+                pq_line("[poolq] OFFSET %s seq=%u fseq=%u blk=%08X sz=%u idx=%u "
                         "kind=%s ftid=%u fret=%08X from=%s atid=%u gen=%s\n",
-                        why ? why : "?", r->seq, r->block, r->size, r->idx,
+                        why ? why : "?", r->seq, r->fseq, r->block, r->size, r->idx,
                         r->trunc ? "beyond-shadow" : "shadow-clean",
                         r->ftid, r->fret, r->nffrom ? fb : "-", r->atid, gs);
             }
@@ -530,10 +564,11 @@ static void pq_locate(pq_rec *r, const char *why) {
         s_segloc++;
         if (s_logged < PQ_LOG_CAP) {
             s_logged++;
-            pq_line("[poolq] OFFSET %s seq=%u blk=%08X sz=%u idx=%u kind=seg "
-                    "off=%u old=%08X new=%08X n=%u live=%08X,%08X,%08X,%08X "
+            pq_line("[poolq] OFFSET %s seq=%u fseq=%u blk=%08X sz=%u idx=%u "
+                    "kind=seg off=%u old=%08X new=%08X n=%u "
+                    "live=%08X,%08X,%08X,%08X "
                     "ftid=%u fret=%08X from=%s atid=%u gen=%s\n",
-                    why ? why : "?", r->seq, r->block, r->size, r->idx,
+                    why ? why : "?", r->seq, r->fseq, r->block, r->size, r->idx,
                     8u + first * 16u, r->segsum[first],
                     pq_seg_hash(r->block, first), ndiff,
                     pq_word(base), pq_word(base + 4u),
@@ -544,19 +579,19 @@ static void pq_locate(pq_rec *r, const char *why) {
         s_segbeyond++;
         if (s_logged < PQ_LOG_CAP) {
             s_logged++;
-            pq_line("[poolq] OFFSET %s seq=%u blk=%08X sz=%u idx=%u "
+            pq_line("[poolq] OFFSET %s seq=%u fseq=%u blk=%08X sz=%u idx=%u "
                     "kind=beyond-window ftid=%u fret=%08X from=%s atid=%u "
                     "gen=%s\n",
-                    why ? why : "?", r->seq, r->block, r->size, r->idx,
+                    why ? why : "?", r->seq, r->fseq, r->block, r->size, r->idx,
                     r->ftid, r->fret, r->nffrom ? fb : "-", r->atid, gs);
         }
     } else {
         s_segclean++;
         if (s_logged < PQ_LOG_CAP) {
             s_logged++;
-            pq_line("[poolq] OFFSET %s seq=%u blk=%08X sz=%u idx=%u "
+            pq_line("[poolq] OFFSET %s seq=%u fseq=%u blk=%08X sz=%u idx=%u "
                     "kind=seg-clean ftid=%u fret=%08X from=%s atid=%u gen=%s\n",
-                    why ? why : "?", r->seq, r->block, r->size, r->idx,
+                    why ? why : "?", r->seq, r->fseq, r->block, r->size, r->idx,
                     r->ftid, r->fret, r->nffrom ? fb : "-", r->atid, gs);
         }
     }
@@ -622,14 +657,14 @@ static int pq_verify_rec(pq_rec *r, const char *why) {
                 "next=%08X nprev=%08X nsize=%08X hdr=%08X tail0=%08X was=%08X "
                 "mutation=%s ftid=%u fstack=%08X/%08X/%08X "
                 "atid=%u astack=%08X/%08X/%08X aseq=%u gen=%s "
-                "seq=%u\n",
+                "seq=%u fseq=%u\n",
                 why ? why : "?", r->block, r->chunk, r->size, r->pool,
                 r->next, r->nprev, r->nsize, r->hsize, tail0, r->tail[0],
                 (tail0 != r->tail[0]) ? "tail-4" : "payload",
                 r->ftid, pq_word(r->fsp), pq_word(r->fsp + 4u),
                 pq_word(r->fsp + 8u), r->atid, pq_word(r->asp),
                 pq_word(r->asp + 4u), pq_word(r->asp + 8u), r->aseq,
-                gs, r->seq);
+                gs, r->seq, r->fseq);
     }
     /* Offset-naming pass: same record, still judged above, so the offsets
      * below belong to the same still-free/same-size chunk. */
@@ -683,13 +718,15 @@ static void pq_stats(void) {
            "live_tail=%u rec=%u merged=%u reuse=%u stale=%u ver_ok=%u "
            "ver_bad=%u double=%u ring=%u class=%u(a=%u b=%u b3=%u b4=%u "
            "other=%u) wild=%u/%u seg=%u(shad=%u trunc=%u loc=%u word=%u "
-           "beyond=%u clean=%u badarg=%u/%u%s)",
+           "beyond=%u clean=%u badarg=%u/%u entry=%u/%u aent=%u/%u fa=%u/%u%s)",
            s_frees, s_bit1, s_bit1_prev0, s_bit1_bad,
            s_live_tail, s_rec, s_merged, s_qreuse, s_qstale,
            s_qok, s_qbad, s_double, s_count, s_cls_runs, s_cls_a, s_cls_b,
            s_cls_b3, s_cls_b4, s_cls_other, s_wild_checks, s_wild_hits,
            s_segrec, s_segshad, s_segtrunc, s_segloc, s_segword,
-           s_segbeyond, s_segclean, s_badarg_hits, s_badarg_checks, xb);
+           s_segbeyond, s_segclean, s_badarg_hits, s_badarg_checks,
+           s_entry_logged, s_entry_seen, s_aent_logged, s_aent_seen,
+           s_fa_logged, s_fa_seen, xb);
     /* Sequenced, not nested in one call: reading pok_b in the same argument
      * list as ka_pool_ok_rejects(&pok_b) has unspecified evaluation order. */
     pok_n = ka_pool_ok_rejects(&pok_b);
@@ -1367,12 +1404,13 @@ void ka_pool_classify_locked(void) {
  * recorded size, next chunk's prev == this chunk and its prev-free bit set), so
  * a split/coalesced chunk whose record has not been retired yet is not reported.
  * No guest memory is written and the free is never withheld.
- * One [poolq] BADARG line per new tuple, capped by the shared log budget; the
- * counters are uncapped, so a clean run still states hits over checks. */
-static void pq_badarg(uint32_t block) {
+ *
+ * Factored out of pq_badarg so the entry correlator can report the same verdict
+ * for every free, not only for the rejects; the ring is therefore walked once
+ * per free and both lines share that pass. */
+static pq_rec *pq_cover(uint32_t block) {
     uint32_t i;
-    pq_bump(&s_badarg_checks);
-    if (!block) return;
+    if (!block) return NULL;
     for (i = 0; i < PQ_RING; i++) {
         pq_rec *r = &s_ring[i];
         uint32_t hs;
@@ -1393,42 +1431,92 @@ static void pq_badarg(uint32_t block) {
         if (!(hs & 1u) || (hs & ~3u) != r->size) continue;
         if (!pq_readable(r->next, 8u)) continue;
         if (pq_word(r->next) != r->chunk || !(pq_word(r->next + 4u) & 2u)) continue;
-        if (block == s_badarg_blk && r->block == s_badarg_in &&
-            r->seq == s_badarg_seq) return;            /* already reported */
-        s_badarg_blk = block;
-        s_badarg_in = r->block;
-        s_badarg_seq = r->seq;
-        pq_bump(&s_badarg_hits);
-        if (s_logged < PQ_LOG_CAP) {
-            uint32_t from[4];
-            char fb[64];
-            int nf = pq_from_chain(g_ebp, from, 4), fl = 0, k;
-            /* chain = the two frames above the free's own caller (from[0] is
-             * [ebp+4], printed separately as caller=). */
-            for (k = 1; k < nf && k <= 2 && fl < (int)sizeof fb - 9; k++)
-                fl += snprintf(fb + (size_t)fl, sizeof fb - (size_t)fl,
-                               "%s%08X", k > 1 ? "," : "", from[k]);
-            fb[fl] = 0;
-            s_logged++;
-            pq_line("[poolq] BADARG free block=%08X inside=%08X sz=%u seq=%u "
-                    "caller=%08X chain=%s tid=%u\n",
-                    block, r->block, r->size, r->seq, pq_word(g_ebp + 4u),
-                    nf > 1 ? fb : "-", ka_guest_tid());
-        }
-        return;
+        return r;
+    }
+    return NULL;
+}
+
+/* Entry-side correlator (dispatch-layer capture, T1). The free's block argument
+ * is host-visible at the free's own EnterCriticalSection, before the guest body
+ * writes the header, and it is the value the allocator inside works on:
+ * size = [block-4] & ~3 is bit-identical to sub_008297E0's read. The *caller*
+ * is not visible at this layer (a lifted call pushes the DEAD0000 dummy return
+ * and 0x00828D80 emits no native32/RECOMP_HOOK site), so this line carries the
+ * free-event ordinal `fseq` instead, which the record pushed at LeaveCS also
+ * carries: blk+tid+fseq joins the pre-body value to the post-body record.
+ * `inside`/`seq`/`gen` are pq_cover's verdict for this same free (0/0/- when no
+ * quarantined record covers the block, which is the common case).
+ * One line per free with its own log budget - the shared victim budget would be
+ * spent in a fraction of a second at the observed free rate. Read-only; the
+ * only guest read is MEM32(block-4), behind pq_readable. */
+static void pq_entry_free(uint32_t idx, uint32_t block, uint32_t fseq,
+                          pq_rec *cov) {
+    uint32_t size = 0u;
+    char gs[96];
+    pq_bump(&s_entry_seen);
+    if (pq_readable(block - 4u, 4u)) size = MEM32(block - 4u) & ~3u;
+    if (cov) pq_gen_str(cov, gs, sizeof gs);
+    else snprintf(gs, sizeof gs, "-");
+    if (s_entry_logged < PQ_LOG_CAP) {
+        s_entry_logged++;
+        pq_line("[poolq] ENTRY free blk=%08X idx=%u size=%u fseq=%u "
+                "inside=%08X/seq=%u gen=%s tid=%u\n",
+                block, idx, size, fseq, cov ? cov->block : 0u,
+                cov ? cov->seq : 0u, gs, ka_guest_tid());
+    }
+}
+
+/* One [poolq] BADARG line per new tuple, capped by the shared log budget; the
+ * counters are uncapped, so a clean run still states hits over checks. `cov` is
+ * the live covering record pq_cover already found for this free. */
+static void pq_badarg(uint32_t block, pq_rec *cov) {
+    pq_rec *r = cov;
+    pq_bump(&s_badarg_checks);
+    if (!r) return;
+    if (block == s_badarg_blk && r->block == s_badarg_in &&
+        r->seq == s_badarg_seq) return;                /* already reported */
+    s_badarg_blk = block;
+    s_badarg_in = r->block;
+    s_badarg_seq = r->seq;
+    pq_bump(&s_badarg_hits);
+    if (s_logged < PQ_LOG_CAP) {
+        uint32_t from[4];
+        char fb[64];
+        int nf = pq_from_chain(g_ebp, from, 4), fl = 0, k;
+        /* chain = the two frames above the free's own caller (from[0] is
+         * [ebp+4], printed separately as caller=). */
+        for (k = 1; k < nf && k <= 2 && fl < (int)sizeof fb - 9; k++)
+            fl += snprintf(fb + (size_t)fl, sizeof fb - (size_t)fl,
+                           "%s%08X", k > 1 ? "," : "", from[k]);
+        fb[fl] = 0;
+        s_logged++;
+        pq_line("[poolq] BADARG free block=%08X inside=%08X sz=%u seq=%u "
+                "caller=%08X chain=%s tid=%u\n",
+                block, r->block, r->size, r->seq, pq_word(g_ebp + 4u),
+                nf > 1 ? fb : "-", ka_guest_tid());
     }
 }
 
 /* Called at the free's own EnterCriticalSection, before the pool lock. */
 void ka_pool_q_free_entry(uint32_t idx, uint32_t block) {
     pq_ctx c;
-    uint32_t hs, hp;
+    uint32_t hs, hp, fseq;
+    pq_rec *cov = NULL;
     int qon = pq_on(), con = pq_cls(), wild = pq_wild(), won = pw_on();
     if (!qon && !con && !wild && !won) return;
-    /* Interior-pointer test first: it needs no guest header read, only the
-     * quarantined ranges, and it names a bad free argument before any other
-     * instrument consumes the event. */
-    if (qon) pq_badarg(block);
+    /* Free-event ordinal, taken before the guest body runs: this is what joins
+     * the ENTRY line below to the record the same free pushes at its LeaveCS,
+     * with no caller identity (none is available at this layer - T1). */
+    fseq = qon ? ++s_fe : 0u;
+    if (qon) {
+        /* Interior-pointer test first: it needs no guest header read, only the
+         * quarantined ranges, and it names a bad free argument before any other
+         * instrument consumes the event. The covering record it finds is handed
+         * to the ENTRY line too, so the ring is walked once per free. */
+        cov = pq_cover(block);
+        pq_badarg(block, cov);
+        pq_entry_free(idx, block, fseq, cov);
+    }
     if (won) {
         t_pw_idx = idx;
         t_pw_blk = block;
@@ -1468,6 +1556,7 @@ void ka_pool_q_free_entry(uint32_t idx, uint32_t block) {
     c.h_prev = hp;
     c.h_size = hs;
     c.ftid = ka_guest_tid();
+    c.fseq = fseq;
     c.fret = pq_word(g_ebp + 4u);
     c.fsp = g_esp;
     /* Free-time ebp-chain attempt for the OFFSET line. Lifted calls push the
@@ -1522,12 +1611,13 @@ void ka_pool_q_free_entry(uint32_t idx, uint32_t block) {
                     if (s_logged < PQ_LOG_CAP) {
                         s_logged++;
                         pq_line("[poolq] DOUBLE blk=%08X sz=%u pool=%08X "
-                                "prev=%08X size=%08X first(tid=%u seq=%u "
-                                "stack=%08X/%08X/%08X) second(tid=%u "
-                                "stack=%08X/%08X/%08X)\n",
+                                "prev=%08X size=%08X first(tid=%u fseq=%u "
+                                "seq=%u stack=%08X/%08X/%08X) second(tid=%u "
+                                "fseq=%u stack=%08X/%08X/%08X)\n",
                                 block, r->size, r->pool, hp, hs, r->ftid,
-                                r->seq, pq_word(r->fsp), pq_word(r->fsp + 4u),
-                                pq_word(r->fsp + 8u), c.ftid, pq_word(c.fsp),
+                                r->fseq, r->seq, pq_word(r->fsp),
+                                pq_word(r->fsp + 4u), pq_word(r->fsp + 8u),
+                                c.ftid, c.fseq, pq_word(c.fsp),
                                 pq_word(c.fsp + 4u), pq_word(c.fsp + 8u));
                     }
                 }
@@ -1568,6 +1658,7 @@ void ka_pool_q_free_done(void) {
 
     memset(&r, 0, sizeof r);
     r.seq = ++s_seq;
+    r.fseq = c.fseq;
     r.state = PQ_REC_FREE;
     r.idx = c.idx;
     r.pool = c.pool;
@@ -1626,14 +1717,37 @@ void ka_pool_q_free_done(void) {
     pq_ring_push(&r);
 }
 
+/* Entry-side alloc correlator: the mirror of pq_entry_free on the allocator's
+ * LeaveCS, where the block is live in EDI and the pool index is the same frame
+ * slot the free hook reads ([ebp+8]). `fseq` is the free-event ordinal of the
+ * record this block retires (0 = no quarantined record covers it), so a
+ * captured free/alloc pair prints the same fseq on both sides. Read-only, own
+ * log budget, MEM32 only behind pq_readable. */
+static void pq_entry_alloc(uint32_t idx, uint32_t block, uint32_t fseq) {
+    uint32_t size = 0u;
+    pq_bump(&s_aent_seen);
+    if (pq_readable(block - 4u, 4u)) size = MEM32(block - 4u) & ~3u;
+    if (s_aent_logged < PQ_LOG_CAP) {
+        s_aent_logged++;
+        pq_line("[poolq] ENTRY alloc blk=%08X idx=%u size=%u fseq=%u "
+                "tid=%u\n", block, idx, size, fseq, ka_guest_tid());
+    }
+}
+
 /* Called at the allocator's LeaveCriticalSection (sub_00829000, block in EDI):
  * record the allocation call site and retire a matching quarantine record. */
 void ka_pool_q_alloc(uint32_t block) {
     pq_rec *hit = NULL;
-    uint32_t i, aep;
+    uint32_t i, aep, idx = 0u;
     pw_alloc(block);
     if (!pq_on()) return;
-    if (!pq_readable(block - 8u, 12u)) return;
+    /* The allocator's own (pool index, block) pair is host-visible here too, so
+     * the alloc side can be printed and joined to the record it retires. */
+    if (pq_readable(g_ebp + 8u, 4u)) idx = MEM32(g_ebp + 8u);
+    if (!pq_readable(block - 8u, 12u)) {
+        pq_entry_alloc(idx, block, 0u);
+        return;
+    }
     aep = pq_amap_put(block);
     /* Reuse generation: this is the only place the *site* of the allocation
      * that takes a quarantined block is still known (tid, [ebp+4], ret), so it
@@ -1649,7 +1763,8 @@ void ka_pool_q_alloc(uint32_t block) {
         if (!r->seq) break;
         if (r->block == block) { hit = r; break; }
     }
-    if (!hit) return;
+    if (!hit) { pq_entry_alloc(idx, block, 0u); return; }
+    pq_entry_alloc(idx, block, hit->fseq);
     if (hit->state == PQ_REC_FREE) {
         hit->state = PQ_REC_REUSED;
         hit->atid = ka_guest_tid();
@@ -1661,6 +1776,27 @@ void ka_pool_q_alloc(uint32_t block) {
     hit->raseq = aep;          /* epoch this put got, 0 = no slot */
     hit->ratid = ka_guest_tid();
     hit->raret = pq_word(g_ebp + 4u);
+}
+
+/* Third caller of the pool free (sub_00828FA0, T1 site FA): its block is live
+ * in EDI at its own LeaveCS, exactly like the allocator's, and its pool index
+ * is read from the same frame slot ([ebp+8], best effort: 0 when that slot is
+ * not readable). Its role is unconfirmed, so this branch is log-only: it never
+ * touches the alloc map or the quarantine ring, and its fseq would not mean
+ * what the allocator's does. Default off (debug.korra.poolq=1), own log budget;
+ * declared at its single call site because host_android.h is comment-only in
+ * this commit (same shape as the reject accessors above). */
+void ka_pool_q_alloc_fa(uint32_t block) {
+    uint32_t idx = 0u, size = 0u;
+    if (!pq_on()) return;
+    pq_bump(&s_fa_seen);
+    if (pq_readable(g_ebp + 8u, 4u)) idx = MEM32(g_ebp + 8u);
+    if (pq_readable(block - 4u, 4u)) size = MEM32(block - 4u) & ~3u;
+    if (s_fa_logged < PQ_LOG_CAP) {
+        s_fa_logged++;
+        pq_line("[poolq] SITE_FA blk=%08X idx=%u size=%u tid=%u\n",
+                block, idx, size, ka_guest_tid());
+    }
 }
 
 /* ---- crash dump --------------------------------------------------------- */
@@ -1684,13 +1820,16 @@ void ka_pool_q_dump(const char *why) {
             "live_tail=%u rec=%u merged=%u reuse=%u stale=%u ver_ok=%u "
             "ver_bad=%u double=%u ring=%u seq=%u class=%u(a=%u b=%u b3=%u "
             "b4=%u other=%u) wild=%u/%u seg=%u(shad=%u trunc=%u loc=%u "
-            "word=%u beyond=%u clean=%u badarg=%u/%u%s)\n",
+            "word=%u beyond=%u clean=%u badarg=%u/%u entry=%u/%u "
+            "aent=%u/%u fa=%u/%u%s)\n",
             why ? why : "?", s_frees, s_bit1, s_bit1_prev0, s_bit1_bad,
             s_live_tail, s_rec, s_merged, s_qreuse, s_qstale, s_qok, s_qbad,
             s_double, s_count, s_seq, s_cls_runs, s_cls_a, s_cls_b, s_cls_b3,
             s_cls_b4, s_cls_other, s_wild_checks, s_wild_hits,
             s_segrec, s_segshad, s_segtrunc, s_segloc, s_segword,
-            s_segbeyond, s_segclean, s_badarg_hits, s_badarg_checks, xb);
+            s_segbeyond, s_segclean, s_badarg_hits, s_badarg_checks,
+            s_entry_logged, s_entry_seen, s_aent_logged, s_aent_seen,
+            s_fa_logged, s_fa_seen, xb);
     {
         char line[400];
         int len = snprintf(line, sizeof line, "[poolq] per-pool frees:");
@@ -1726,10 +1865,10 @@ void ka_pool_q_dump(const char *why) {
         if (!r->seq) continue;
         pq_line("[poolq] tail #%u blk=%08X sz=%u hdr=%08X st=%u next=%08X "
                 "nprev=%08X ftid=%u fret=%08X atid=%u aseq=%u regen=%u "
-                "ra=%u/%u/%08X seq=%u\n",
+                "ra=%u/%u/%08X seq=%u fseq=%u\n",
                 (s_seq - r->seq) + 1u, r->block, r->size, r->hsize, r->state,
                 r->next, r->nprev, r->ftid, r->fret, r->atid, r->aseq,
-                r->regen, r->raseq, r->ratid, r->raret, r->seq);
+                r->regen, r->raseq, r->ratid, r->raret, r->seq, r->fseq);
     }
     if (s_pw == 1) {
         char pwbuf[256];
