@@ -66,17 +66,21 @@
  *     host-visible at the free's own EnterCriticalSection, before the guest
  *     writes the header, and it is bit-identical to the value the allocator
  *     inside uses (sub_008297E0: size = [block-4] & ~3). So one [poolq] ENTRY
- *     free line per free prints blk/idx/size plus the interior test's verdict
- *     for that same block, stamped with the free-event ordinal `fseq`. The
+ *     free line prints blk/idx/size plus the interior test's verdict for that
+ *     same block, stamped with the free-event ordinal `fseq`. The line is
+ *     printed only when the interior test ties this free to a live quarantined
+ *     record - that is the case the writer hunt needs, and at the observed
+ *     ~256 frees/s a line per free would spend PQ_LOG_CAP in under a second and
+ *     leave the crash dump's fseq= without a matching ENTRY line. The
  *     record pushed at LeaveCS carries the same fseq and prints it on every
  *     line that names it (VICTIM/OFFSET/DOUBLE/tail), so blk+tid+fseq joins the
  *     pre-body value to the post-body record with no caller identity. The alloc
  *     side prints [poolq] ENTRY alloc with the fseq of the record its block
  *     retires, and the pool free's third caller (0x00828FA0) gets a log-only
  *     [poolq] SITE_FA line - its role is unconfirmed, so it must not feed the
- *     alloc bookkeeping. Both entry lines are bounded by PQ_LOG_CAP through
- *     their own budgets: the free line prints for every free, which would spend
- *     the shared victim budget in a fraction of a second.
+ *     alloc bookkeeping. All three lines carry their own PQ_LOG_CAP budget
+ *     (logged/seen on the stats and dump lines), so none of them can spend the
+ *     shared victim budget.
  *
  * What it deliberately does NOT do: it never prevents the guest allocator from
  * reusing a block (that would need a hook the host does not have - the free is
@@ -717,8 +721,9 @@ static void pq_stats(void) {
     ka_log("[poolq] stats frees=%u bit1=%u bit1_prev0=%u bit1_bad=%u "
            "live_tail=%u rec=%u merged=%u reuse=%u stale=%u ver_ok=%u "
            "ver_bad=%u double=%u ring=%u class=%u(a=%u b=%u b3=%u b4=%u "
-           "other=%u) wild=%u/%u seg=%u(shad=%u trunc=%u loc=%u word=%u "
-           "beyond=%u clean=%u badarg=%u/%u entry=%u/%u aent=%u/%u fa=%u/%u%s)",
+           "other=%u) wild=%u/%u(chk/hit) seg=%u(shad=%u trunc=%u loc=%u "
+           "word=%u beyond=%u clean=%u badarg=%u/%u(hit/chk) "
+           "entry=%u/%u aent=%u/%u fa=%u/%u(log/seen)%s)",
            s_frees, s_bit1, s_bit1_prev0, s_bit1_bad,
            s_live_tail, s_rec, s_merged, s_qreuse, s_qstale,
            s_qok, s_qbad, s_double, s_count, s_cls_runs, s_cls_a, s_cls_b,
@@ -1444,19 +1449,30 @@ static pq_rec *pq_cover(uint32_t block) {
  * and 0x00828D80 emits no native32/RECOMP_HOOK site), so this line carries the
  * free-event ordinal `fseq` instead, which the record pushed at LeaveCS also
  * carries: blk+tid+fseq joins the pre-body value to the post-body record.
- * `inside`/`seq`/`gen` are pq_cover's verdict for this same free (0/0/- when no
- * quarantined record covers the block, which is the common case).
- * One line per free with its own log budget - the shared victim budget would be
- * spent in a fraction of a second at the observed free rate. Read-only; the
- * only guest read is MEM32(block-4), behind pq_readable. */
+ * `inside`/`seq` are the covering record pq_cover found; no live record covers
+ * the block (the common case) and the line is not printed at all.
+ *
+ * Budget: only a covered free is logged. At the observed ~256 frees/s a line
+ * per free spends PQ_LOG_CAP in ~0.8 s, and then the crash dump's fseq= has no
+ * matching ENTRY line - the join would be decorative exactly when the fault is
+ * judged. The covered free *is* the case the hunt needs (it is the same event a
+ * BADARG names, with the pre-body header size and the ordinal added).
+ *
+ * `gen=` caveat: it is pq_gen_str's OFFSET-side verdict, evaluated here before
+ * the guest body runs and for the *cover* record's block, not for this free's
+ * block. So `gen=live-alloc(...)` means the alloc map still holds the cover
+ * record's block (header and map disagree); it is NOT evidence that this free's
+ * block was reallocated, and it is not a mutation verdict.
+ *
+ * Read-only; the only guest read is MEM32(block-4), behind pq_readable. */
 static void pq_entry_free(uint32_t idx, uint32_t block, uint32_t fseq,
                           pq_rec *cov) {
     uint32_t size = 0u;
     char gs[96];
     pq_bump(&s_entry_seen);
+    if (!cov) return;
     if (pq_readable(block - 4u, 4u)) size = MEM32(block - 4u) & ~3u;
-    if (cov) pq_gen_str(cov, gs, sizeof gs);
-    else snprintf(gs, sizeof gs, "-");
+    pq_gen_str(cov, gs, sizeof gs);
     if (s_entry_logged < PQ_LOG_CAP) {
         s_entry_logged++;
         pq_line("[poolq] ENTRY free blk=%08X idx=%u size=%u fseq=%u "
@@ -1819,9 +1835,9 @@ void ka_pool_q_dump(const char *why) {
     pq_line("[poolq] dump %s frees=%u bit1=%u bit1_prev0=%u bit1_bad=%u "
             "live_tail=%u rec=%u merged=%u reuse=%u stale=%u ver_ok=%u "
             "ver_bad=%u double=%u ring=%u seq=%u class=%u(a=%u b=%u b3=%u "
-            "b4=%u other=%u) wild=%u/%u seg=%u(shad=%u trunc=%u loc=%u "
-            "word=%u beyond=%u clean=%u badarg=%u/%u entry=%u/%u "
-            "aent=%u/%u fa=%u/%u%s)\n",
+            "b4=%u other=%u) wild=%u/%u(chk/hit) seg=%u(shad=%u trunc=%u "
+            "loc=%u word=%u beyond=%u clean=%u badarg=%u/%u(hit/chk) "
+            "entry=%u/%u aent=%u/%u fa=%u/%u(log/seen)%s)\n",
             why ? why : "?", s_frees, s_bit1, s_bit1_prev0, s_bit1_bad,
             s_live_tail, s_rec, s_merged, s_qreuse, s_qstale, s_qok, s_qbad,
             s_double, s_count, s_seq, s_cls_runs, s_cls_a, s_cls_b, s_cls_b3,
