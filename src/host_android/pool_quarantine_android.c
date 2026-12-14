@@ -1778,9 +1778,12 @@ static void pq_entry_alloc(uint32_t idx, uint32_t block, uint32_t fseq) {
  * (and possibly part of the known ~5.5 % map-miss rate). `idx` is the pool index
  * from [ebp+8] (0 when that slot is not readable).
  *
- * Read-only w.r.t. the guest: the map insert is host memory, the ring matches by
- * pointer equality, so a wild block only inserts a dead map key, and every
- * MEM32 sits behind pq_readable. The map is shared by both sites, so this also
+ * Read-only w.r.t. the guest, but not consequence-free: the map insert is host
+ * memory, every MEM32 sits behind pq_readable, and a wild value can only (a)
+ * insert a dead map key, or (b) when it happens to equal a block still on the
+ * ring, retire that record as REUSED early and so suppress the eviction
+ * verification it would otherwise have got - the same exposure the primary hook
+ * has always had, not a new one. The map is shared by both sites, so this also
  * spends hash slots; a miss stays visible as atid=0/aent= on the counters. The
  * insert itself is idempotent (same key refreshes the entry), so a path that
  * somehow reached both sites would double only the accounting lines. */
@@ -1846,10 +1849,12 @@ void ka_pool_q_alloc(uint32_t block) {
  * such block without a map entry, which the free side then reported as a map
  * miss.
  *
- * The block at this LeaveCS is that returned chunk. The SITE_FA line is this
- * site's own denominator (s_fa_seen/logged) and is printed immediately before
- * this allocation's shared [poolq] ENTRY alloc line. No pw_alloc here: the [pw]
- * baseline belongs to the primary allocator only. Default off
+ * The block at this LeaveCS is that returned chunk - 0 when the helper failed,
+ * in which case this stops after its own SITE_FA line. The SITE_FA line is this
+ * site's denominator (s_fa_seen/logged, every sighting) and is printed
+ * immediately before this allocation's shared [poolq] ENTRY alloc line. No
+ * pw_alloc here: the [pw] baseline belongs to the primary allocator only.
+ * Default off
  * (debug.korra.poolq=1); declared at its single call site because
  * host_android.h is comment-only in this commit (same shape as the reject
  * accessors above). */
@@ -1864,6 +1869,19 @@ void ka_pool_q_alloc_fa(uint32_t block) {
         pq_line("[poolq] SITE_FA blk=%08X idx=%u size=%u tid=%u\n",
                 block, idx, size, ka_guest_tid());
     }
+    /* A helper failure returns 0 in EAX (and EDI follows it), so this site can
+     * reach its LeaveCS with block == 0. No chunk was handed out, so a zero must
+     * not produce an ENTRY alloc line, a map key or an aent= count: aent=/fa=
+     * are read as hand-out denominators, and fa= already recorded this sighting
+     * as one SITE_FA line with blk=00000000. The primary allocator has the same
+     * shape - `edi = eax` at recomp_0054.c:91835 (0x0082904C), test/je to the
+     * shared tail 0x00829061 whose LeaveCS import call is at :91861 with EDI
+     * still the chunk or 0 - but its zero path is deliberately left alone:
+     * aent= has been reported since e26e5e8, and silently dropping entries from
+     * a series T3 may already quote would rewrite what earlier logs mean. That
+     * zero case is harmless and visible (readability fails, one ENTRY alloc
+     * blk=00000000, no map key), so the two sites differ on purpose. */
+    if (!block) return;
     pq_alloc_common(idx, block);
 }
 

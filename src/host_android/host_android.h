@@ -117,7 +117,9 @@ void      ka_pool_guard_free(uint32_t pool_index, uint32_t block);
  * 0xCA1EF0/0x48, EnterCS pool+0x20, (size, class, [pool+0x38]) into
  * sub_00829980, size+4 added to [pool+0x40], block in eax, no call to
  * sub_00828D80 - so keeping it out of the map made its blocks read as map
- * misses when the free later judged them. All three lines are bounded by
+ * misses when the free later judged them. A zero block (the helper failed)
+ * stops that site after its SITE_FA line: aent=/fa= are hand-out denominators.
+ * All three lines are bounded by
  * PQ_LOG_CAP through their own budgets and report logged/seen as `entry=`,
  * `aent=` and `fa=` on the stats and dump lines. Read-only: the only guest
  * reads are MEM32(block-4) and the guest frame slot, both behind
