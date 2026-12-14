@@ -73,6 +73,11 @@ void handle_cmd(android_app* app, int32_t cmd) {
 #elif KORRA_LINK_GUEST
                 ka_window_set(state->window);
 #endif
+                /* The compositor's frame-rate hint belongs to the window, so it
+                 * is applied here, once per bind, and after the surface bind
+                 * above: on the per-16 ms tick it only repeated work that is
+                 * already stored on the window's producer. */
+                korra_perf_frame(state->window, 0, korra_perf_target_ns());
             }
             break;
         case APP_CMD_TERM_WINDOW:
@@ -80,6 +85,8 @@ void handle_cmd(android_app* app, int32_t cmd) {
 #if KORRA_WITH_DXVK
             dxvkAndroidSetWindow(nullptr);
 #endif
+            /* Re-applied on the next bind even if this same window returns. */
+            korra_perf_frame(nullptr, 0, 0);
             state->window = nullptr;
             break;
         case APP_CMD_WINDOW_RESIZED:
@@ -227,7 +234,6 @@ extern "C" void android_main(android_app* app) {
             continue;
         }
 
-        const long long frame_start = now_ns();
         if (!state.guest_started && korra_install_ready()) {
             state.guest_started =
                 korra_guest_start(korra_install_gamedata(), state.window) == 0;
@@ -235,15 +241,18 @@ extern "C" void android_main(android_app* app) {
         if (state.guest_started) {
             korra_guest_frame(state.window);
         }
-        const long long frame_end = now_ns();
-        korra_perf_frame(state.window, frame_end - frame_start, korra_perf_target_ns());
+        /* The tick's own duration is not a frame time: the guest's Present is
+         * where frame pacing and the platform hint come from
+         * (src/host_android/frame_probe_android.c), so nothing is measured
+         * around this body. The clock read below is the 1 Hz report's. */
+        const long long tick_end = now_ns();
 
         state.frames++;
-        if (frame_end - state.last_report_ns >= 1000000000LL) {
+        if (tick_end - state.last_report_ns >= 1000000000LL) {
             korra_logv("shell: %llu frames, %llu touch events, %llu key events, guest=%s",
                        state.frames, state.touch_events, state.key_events,
                        state.guest_started ? "stub" : "not linked");
-            state.last_report_ns = frame_end;
+            state.last_report_ns = tick_end;
         }
     }
 

@@ -20,6 +20,16 @@
  * would tell the platform the app finishes instantly. src/host_android's frame
  * probe calls korra_perf_guest_frame() once per Present with the real frame
  * time.
+ *
+ * Neither mechanism is on the shell's per-tick path. The frame-rate hint is a
+ * property of the *window*, so it is applied when the window is bound
+ * (jni_bridge's APP_CMD_INIT_WINDOW) and only again when the window or the
+ * rate changes. ADPF is the other way round: a session names the threads it
+ * covers, and the platform rejects reports from a thread the session does not
+ * list - this file's init runs on the shell thread while the reports come from
+ * the render thread. The session is therefore created on the first call from
+ * the reporting thread (once), and after a create or a report fails the
+ * mechanism is switched off for the run instead of being retried per frame.
  */
 #include "korra_android.h"
 
@@ -46,11 +56,16 @@ static create_session_fn create_session;
 static report_actual_fn report_actual;
 static set_threads_fn set_threads;
 static set_frame_rate_fn set_frame_rate;
+static APerformanceHintManager* manager;    /* for the lazy session create */
 static APerformanceHintSession* session;
+static int32_t session_tid;                 /* the thread the session names */
+static int session_off;                     /* create or report failed: not retried */
+static int foreign_tid_logged;
 static int initialised;
 static long long target_ns = 33333333LL;   /* 30 fps: the port's default */
 static float hinted_fps = 30.0f;
-static int report_failed;
+static void* applied_window;                /* last window the rate went to */
+static float applied_fps;
 
 /* The rate the port asks for and the hints follow. Property first, so a run can
  * ask for the engine's 60 (debug.korra.fps=60) or an uncapped probe (0). */
@@ -84,37 +99,90 @@ void korra_perf_init(void) {
     }
 
     if (get_manager && create_session) {
-        APerformanceHintManager* manager = get_manager();
-        /* A session needs at least one real thread id; the empty list this
-         * used to pass made createSession answer NULL ("session=no" in every
-         * log so far). The shell thread is the one this call runs on. */
-        int32_t thread = (int32_t)gettid();
-        if (manager) {
-            session = create_session(manager, &thread, 1, target_ns);
-        }
+        /* The manager is fetched here; the session deliberately is not. A
+         * session names the threads it covers, and the thread whose work is
+         * worth reporting is the guest's render thread (see
+         * korra_perf_guest_frame), which does not exist yet: this runs on the
+         * shell thread. A session created here would name the shell thread and
+         * reject every report from the render thread - which is what the old
+         * code did, once per Present. */
+        manager = get_manager();
     }
     korra_logv("perf: adpf=%s setFrameRate=%s session=%s target=%.1fms (%.0ffps)",
                get_manager && create_session ? "yes" : "no",
                set_frame_rate ? "yes" : "no",
-               session ? "yes" : "no",
+               manager && report_actual ? "lazy" : "no",
                (double)target_ns / 1e6, (double)hinted_fps);
 }
 
+/* Applies the compositor's frame-rate hint to a window. Called from the shell
+ * when the window is bound (jni_bridge.cpp, APP_CMD_INIT_WINDOW) and with NULL
+ * when it goes away (APP_CMD_TERM_WINDOW), never per frame: setFrameRate sets
+ * state on the window's producer, so repeating it every 16 ms only adds a
+ * binder-side no-op. work_ns is accepted for the historical signature and is
+ * not used - the shell tick's body is microseconds and is not a frame. */
 void korra_perf_frame(void* native_window, long long work_ns, long long target) {
     (void)work_ns;
-    if (native_window && set_frame_rate) {
-        set_frame_rate(native_window, hinted_fps, 0 /* ADAPTIVE */);
+    if (!native_window) {
+        /* The window is gone: forget what it was told so the next bind applies
+         * the rate again even if the same ANativeWindow comes back. */
+        applied_window = NULL;
+        applied_fps = 0.0f;
+        return;
     }
-    (void)target;
+    /* The caller passes the port's deadline (korra_perf_target_ns), so a rate
+     * change re-applies; the same 1..240 range korra_perf_target_ns accepts. */
+    if (target > 0) {
+        float fps = 1000000000.0f / (float)target;
+        if (fps >= 1.0f && fps <= 240.0f) hinted_fps = fps;
+    }
+    if (!set_frame_rate) return;
+    if (native_window == applied_window && hinted_fps == applied_fps) return;
+    if (set_frame_rate(native_window, hinted_fps, 0 /* ADAPTIVE */) == 0) {
+        applied_window = native_window;
+        applied_fps = hinted_fps;
+        korra_logv("perf: window frame rate %.2ffps (adaptive) on %p",
+                   (double)hinted_fps, native_window);
+    }
 }
 
 /* Called once per guest Present (src/host_android/frame_probe_android.c) with
  * the frame's wall time: the only number worth reporting, because it is the one
- * the player sees. */
+ * the player sees. Runs on the rendering thread, which is the thread the ADPF
+ * session must name, so the session is created here on its first call. */
 void korra_perf_guest_frame(long long work_ns) {
-    if (!session || !report_actual || work_ns <= 0) return;
-    if (report_actual(session, (int64_t)work_ns) < 0 && !report_failed++) {
-        korra_logv("perf: reportActualWorkDuration rejected (session targets another thread)");
+    if (session_off || work_ns <= 0) return;
+
+    int32_t tid = (int32_t)gettid();
+    if (!session) {
+        if (!create_session || !report_actual || !manager) {
+            session_off = 1;
+            return;
+        }
+        session = create_session(manager, &tid, 1, target_ns);
+        if (!session) {
+            session_off = 1;   /* one attempt per run, never per frame */
+            korra_logv("perf: adpf createSession failed on tid %d, hints off", (int)tid);
+            return;
+        }
+        session_tid = tid;
+        korra_logv("perf: adpf session on render tid %d (target %.1fms)",
+                   (int)tid, (double)target_ns / 1e6);
+    } else if (tid != session_tid) {
+        /* A session covers the threads it was created with. Reports from any
+         * other thread answer an error, so say it once instead of per frame. */
+        if (!foreign_tid_logged) {
+            foreign_tid_logged = 1;
+            korra_logv("perf: adpf report from tid %d skipped (session binds %d)",
+                       (int)tid, (int)session_tid);
+        }
+        return;
+    }
+
+    if (report_actual(session, (int64_t)work_ns) < 0) {
+        session_off = 1;   /* the platform refused this session: stop calling */
+        korra_logv("perf: adpf reportActualWorkDuration rejected on tid %d, hints off",
+                   (int)tid);
     }
 }
 
