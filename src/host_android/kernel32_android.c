@@ -138,6 +138,27 @@ static void slot_dump(uint32_t h, uint32_t param) {
            MEM32(param + 0x10), MEM32(param + 0x14),
            MEM32(param + 0x18), MEM32(param + 0x1c), mgr, flags);
 }
+/* Per-wait pool-hunt diagnostics, off by default (2026-12-14). Every successful
+ * wait in k_WaitForSingleObject() used to pay ka_thread_self_param() - a 256
+ * entry pthread_equal scan of the thread table - plus slot_is_pool() and, on a
+ * pool slot, slot_dump()'s eleven MEM32 reads, before returning to the guest.
+ * That is a diagnostic cost on the hot path (42 waits per render frame), so the
+ * pool hunt arms it explicitly with debug.korra.waitdiag=1. The flag covers only
+ * the "slot:" line path; the wait itself, its 1 ms poll, the machine ticket and
+ * every other log line are unchanged. Consequence to know when reading a log:
+ * ka_slot_rejects()'s denominators (counted inside slot_is_pool) only accrue
+ * while the flag is armed, so poolq's 1 Hz line reports 0 otherwise. */
+static int wait_diag_on(void) {
+    static int on = -1;
+    if (on < 0) {
+        char v[PROP_VALUE_MAX] = {0};
+        __system_property_get("debug.korra.waitdiag", v);
+        on = (v[0] == '1') ? 1 : 0;
+        ka_log("[waitdiag] slot dump=%s (debug.korra.waitdiag=%d)",
+               on ? "on" : "off", on);
+    }
+    return on;
+}
 
 /* ------------------------------------------------------ critical sections */
 /* The engine initialises a critical section per object and does not delete it
@@ -1171,6 +1192,15 @@ static void k_WaitForSingleObject(void) {
     uint32_t h = A32(0), ms = A32(1);
     ka_obj snap;
     int idx = -1;
+    /* Its own g_obj_lock hold, deliberately (2026-12-14): the wait below
+     * re-resolves the same handle under the same lock, which looks foldable, but
+     * the two acquisitions cannot merge. This copy is the input to the
+     * wait_poll_probe() context (kind/manual, read *during* the poll loop) and to
+     * the repeat-wait line, and between the two holds sit ka_log() calls from
+     * both per-wait probes. Merging would mean holding g_obj_lock across a
+     * write(2) on every wait - a lock-hold change far larger than the ~40 ns an
+     * uncontended second acquisition costs - and moving the probes after the wait
+     * would leave the poll callback without the object state it reports. */
     int isobj = ka_obj_snapshot(h, &snap, &idx);
     /* Repeat-wait probe (M3, 2026-11-21). The pool worker sub_007414E0 spins
      * at ~20k loop passes a second after the first thirteen presents, and the
@@ -1251,8 +1281,10 @@ static void k_WaitForSingleObject(void) {
          * first dword names a heap object is a pool slot: the engine's
          * per-thread CreateThread parameter blocks also live in the heap
          * (0x1000 at +0), and reading those produced 400 identical
-         * `fn=00000000` lines in the baseline as well. */
-        {
+         * `fn=00000000` lines in the baseline as well. Off unless
+         * debug.korra.waitdiag=1: this is three scans plus a log on every
+         * successful wait. */
+        if (wait_diag_on()) {
             uint32_t sp = ka_thread_self_param();
             if (slot_is_pool(sp)) {
                 static int n3;
