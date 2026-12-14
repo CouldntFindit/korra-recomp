@@ -529,6 +529,15 @@ static void k_EnterCriticalSection(void) {
      * guest reads the header for coalesce. Read-only, default off. */
     if (g_cur_func == 0x00828D80u)
         ka_pool_classify_locked();
+    /* Wild-free containment (pool_wildguard_android.c, default on): with the
+     * pool lock held, if the free's block argument is not a plausible chunk,
+     * null EBX so the lifted body's sub_008297E0(0)/sub_00829880(region,0,0)
+     * take their NULL guards instead of dereferencing/writing through it.
+     * The check also credits the +4 that the nulled body will subtract from
+     * [pool_rec+0x40] (one-shot, under this lock). */
+    if (g_cur_func == 0x00828D80u &&
+        ka_wildguard_free_check(MEM32(g_ebp + 8u), MEM32(g_ebp + 0xCu)))
+        g_ebx = 0;
     RETV(1);
 }
 static void k_LeaveCriticalSection(void) {

@@ -132,6 +132,15 @@ void      ka_pool_q_alloc(uint32_t block);    /* at sub_00829000's LeaveCS */
  * at its single call site (kernel32_android.c) because this header is
  * comment-only in this commit. */
 void      ka_pool_classify_locked(void);      /* after the free's pool lock */
+/* Wild-free containment at the pool free (pool_wildguard_android.c), called
+ * from the free's EnterCS shim after the pool lock is held and before RETV(1):
+ * returns 1 when the block argument is implausible and the free must be
+ * neutralised (the shim sets g_ebx = 0 so sub_008297E0(0) and
+ * sub_00829880(region,0,0) take their NULL guards), 0 when it looks valid.
+ * Default ON; debug.korra.wildguard=0 disables (cached). On a hit it credits
+ * the +4 the nulled body subtracts from [pool_rec+0x40] (one-shot) and logs
+ * one capped [wildguard] WILDFREE line. */
+uint32_t  ka_wildguard_free_check(uint32_t pool_index, uint32_t block);
 void      ka_pool_q_dump(const char *why);    /* crash handler, raw fd */
 void      ka_ring_dump(const char *why);
 void      ka_obj_check(void);
