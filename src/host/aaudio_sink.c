@@ -9,6 +9,8 @@
  *
  * What changed against the M3 hand-off version (docs/AUDIO_ANDROID.md):
  *   - the callback reads cached channel/rate/format, never calls into AAudio;
+ *     the xrun count and the 1 Hz line are a separate reporter thread's job,
+ *     so note_block() is pure accumulation;
  *   - a device rate other than 48000 is resampled (carried position across
  *     blocks), so the 44.1 kHz refusal is a working path, not a warning;
  *   - the WAV dump is written at the device rate and its header says so, so
@@ -69,8 +71,18 @@ static float g_hist_l[RS_H], g_hist_r[RS_H];
 static korra_audio_stats g_stats;
 static double g_rms_sum;
 static unsigned long long g_rms_n;
-static unsigned long long g_last_log;
-static int g_last_xrun;
+
+/* The 1 Hz line and everything that reads the device for it. The callback used
+ * to call AAudioStream_getXRunCount from note_block, i.e. from inside the
+ * data callback, and that was the only AAudio call on that path. It is a
+ * separate thread now: the callback only accumulates, and this reads the xrun
+ * count and writes the log line off the RT thread. Every field the line prints
+ * is cumulative for the run, so nothing has to be handed over between the two
+ * - a snapshot read here prints the same numbers the callback would have. */
+static unsigned long long g_last_log;   /* reporter only */
+static int g_last_xrun;                 /* reporter/stop only */
+static pthread_t g_rep_thread;
+static volatile int g_rep_quit, g_rep_started;
 
 /* Defined at the bottom; the callback and start/stop use them. */
 static void dump_open(void);
@@ -81,6 +93,8 @@ static double adb(double lin) {
     return lin <= 1e-9 ? -180.0 : 20.0 * log10(lin);
 }
 
+/* RT path: accumulate only. No AAudio call, no log write - both live in the
+ * reporter below, which also reads AAudioStream_getXRunCount. */
 static void note_block(const float *p, int frames) {
     double peak = 0.0, sum = 0.0;
     int i, n = frames * KORRA_AUDIO_CHANNELS;
@@ -97,18 +111,48 @@ static void note_block(const float *p, int frames) {
     if (peak < 3.16e-4) g_stats.silent_frames += (unsigned long long)frames;
     else if (!g_stats.first_sound_frame)
         g_stats.first_sound_frame = g_stats.frames;
-    if (g_stats.frames - g_last_log >= (unsigned long long)g_out_rate) {
-        int xrun = (int)AAudioStream_getXRunCount(g_stream);
-        g_last_log = g_stats.frames;
-        alog("%.1f s frames=%llu peak=%.1f dBFS rms=%.1f dBFS quiet=%.1f s "
-             "underruns=%llu xruns=%d (%d new)",
-             (double)g_stats.frames / (double)g_out_rate, g_stats.frames,
-             adb(g_stats.peak),
-             adb(g_rms_n ? sqrt(g_rms_sum / (double)g_rms_n) : 0.0),
-             (double)g_stats.silent_frames / (double)g_out_rate,
-             g_stats.underruns, xrun, xrun - g_last_xrun);
-        g_last_xrun = xrun;
+}
+
+/* The one place the sink asks the device for its xrun count. Runs on the
+ * reporter thread (or on stop(), after that thread was joined), never on the
+ * callback thread. A negative answer is AAudio refusing the call, not a count:
+ * the last good value is reported instead. */
+static void reporter_report(void) {
+    unsigned long long frames = g_stats.frames;
+    int xrun = g_last_xrun, newx = 0;
+    if (g_stream) {
+        int r = (int)AAudioStream_getXRunCount(g_stream);
+        if (r >= 0) {
+            xrun = r;
+            newx = r - g_last_xrun;
+            g_last_xrun = r;
+        }
     }
+    g_last_log = frames;
+    alog("%.1f s frames=%llu peak=%.1f dBFS rms=%.1f dBFS quiet=%.1f s "
+         "underruns=%llu xruns=%d (%d new)",
+         (double)frames / (double)(g_out_rate ? g_out_rate : KORRA_AUDIO_RATE),
+         frames, adb(g_stats.peak),
+         adb(g_rms_n ? sqrt(g_rms_sum / (double)g_rms_n) : 0.0),
+         (double)g_stats.silent_frames / (double)(g_out_rate ? g_out_rate : KORRA_AUDIO_RATE),
+         g_stats.underruns, xrun, newx);
+}
+
+/* Wake often enough that stop() is not held up, and log on the same condition
+ * the callback used: one line per second of frames handed to the device. */
+static void *reporter_main(void *arg) {
+    struct timespec ts;
+    (void)arg;
+    ts.tv_sec = 0;
+    ts.tv_nsec = 250 * 1000 * 1000;
+    while (!__atomic_load_n(&g_rep_quit, __ATOMIC_ACQUIRE)) {
+        nanosleep(&ts, NULL);
+        if (__atomic_load_n(&g_rep_quit, __ATOMIC_ACQUIRE)) break;
+        if (g_stats.frames - g_last_log >=
+            (unsigned long long)(g_out_rate ? g_out_rate : KORRA_AUDIO_RATE))
+            reporter_report();
+    }
+    return NULL;
 }
 
 /* AAudio always hands us the stream's real channel count; the mixer produces
@@ -344,11 +388,34 @@ int korra_audio_sink_start(korra_audio_render_fn fn) {
     }
     g_live = 1;
     alog("sink live (aaudio %d ch %d Hz)", g_out_channels, g_out_rate);
+    /* The 1 Hz line and its AAudioStream_getXRunCount read. Started after the
+     * stream is running, so the callback never has to reach the device for it;
+     * if the thread cannot start the run keeps mixing and says so. */
+    __atomic_store_n(&g_rep_quit, 0, __ATOMIC_RELEASE);
+    if (pthread_create(&g_rep_thread, NULL, reporter_main, NULL) == 0) {
+        g_rep_started = 1;
+    } else {
+        alog("reporter thread failed: the 1 Hz line (and xruns) is only in the "
+             "stop line for this run");
+    }
     return g_live;
 }
 
 void korra_audio_sink_stop(void) {
     if (!g_stream) return;
+    /* Join the reporter before the stream goes away: it is the only caller of
+     * AAudioStream_getXRunCount, and it must not hold the handle while it is
+     * closed. Then read the count once here, on this (non-RT) thread, so the
+     * closing line reports the device's final number. */
+    if (g_rep_started) {
+        __atomic_store_n(&g_rep_quit, 1, __ATOMIC_RELEASE);
+        pthread_join(g_rep_thread, NULL);
+        g_rep_started = 0;
+    }
+    {
+        int xrun = (int)AAudioStream_getXRunCount(g_stream);
+        if (xrun >= 0) g_last_xrun = xrun;
+    }
     AAudioStream_requestStop(g_stream);
     AAudioStream_close(g_stream);     /* waits for a running callback to finish */
     g_stream = NULL;

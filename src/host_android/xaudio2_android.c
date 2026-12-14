@@ -548,16 +548,27 @@ static void xv_read_at(xv_voice *v, double p, float *l, float *r) {
     *r = r0 + (r1 - r0) * f;
 }
 
-/* FNV-1a over every second word of a slice. Cheap enough to run per submit
- * (1024 reads for a 8192-byte buffer) and it answers one question the probe
+/* FNV-1a over a bounded sample of a slice. It answers one question the probe
  * cannot otherwise: was the payload the host mixes the same bytes the engine
  * handed over at SubmitSourceBuffer, or did the engine rewrite the buffer while
- * it was still queued? */
+ * it was still queued?
+ *
+ * It used to walk every second word - 1024 reads of a 8192-byte block, under
+ * g_lock, on every submit (and again from the mixer for the OOR probe, i.e. on
+ * the sink's callback thread). Now it is a diagnostic (gated at verbose >= 2 at
+ * both call sites, so a default run performs zero hashes) and it reads at most
+ * XV_HASH_SAMPLES words spread evenly across the whole slice. The same
+ * (data, frames, align) always yields the same word set, so the submit-time hash
+ * and the probe-time hash still compare like with like, and the sample still
+ * covers the slice's end, not just its head. */
+#define XV_HASH_SAMPLES 64u
 static uint32_t xv_slice_hash(uint32_t data, uint32_t frames, uint32_t align) {
-    uint32_t h = 2166136261u, i, words;
+    uint32_t h = 2166136261u, i, k, words, stride;
     if (!data || !align || align < 4) return 0;
     words = frames * (align / 4);
-    for (i = 0; i < words; i += 2) {
+    if (!words) return 0;
+    stride = words > XV_HASH_SAMPLES ? words / XV_HASH_SAMPLES : 1u;
+    for (k = 0, i = 0; k < XV_HASH_SAMPLES && i < words; k++, i += stride) {
         uint32_t va = data + i * 4;
         if (!xv_readable(va, 4)) return 0;
         h = (h ^ MEM32(va)) * 16777619u;
@@ -676,7 +687,12 @@ static void xv_mix_voice(xv_voice *v, float *out, int frames) {
                 uint32_t va = s->data + rel * v->block_align;
                 if (xv_readable(va, 4)) raw = MEM32(va);
             }
-            if (s->data)
+            /* Same bound, same word set as the submit: only worth the reads when
+             * a submit-time hash exists (verbose >= 2), because the comparison is
+             * the only thing this hash is for. The rest of the one-shot OOR
+             * diagnostic below (raw word, ring/frame words, slice profile) is
+             * unconditional and stays. */
+            if (s->data && s->hash)
                 now_hash = xv_slice_hash(s->data, (uint32_t)(s->end - s->start),
                                          v->block_align);
             xv_log("voice %d bad sample l=%g r=%g (pos %.1f, slice [%llu,%llu), "
@@ -688,7 +704,8 @@ static void xv_mix_voice(xv_voice *v, float *out, int frames) {
                    v->matrix_ch, v->qcount, v->rate, (double)v->ratio, s->data,
                    now_hash, s->hash,
                    now_hash && s->hash && now_hash != s->hash
-                       ? " - REWRITTEN since submit" : "");
+                       ? " - REWRITTEN since submit"
+                       : (!s->hash ? " - hash off below log level 2" : ""));
             /* The words around the sample, so the burst's shape can be read off
              * one line: contiguous (a header/tail) or periodic (a stride bug). */
             if (s->data) {
@@ -1301,7 +1318,12 @@ static uint32_t src_call(int slot) {
         slot_p->end = end;
         slot_p->data = data + (uint32_t)((size_t)play_begin * v->block_align);
         slot_p->ctx = ctx;
-        slot_p->hash = xv_slice_hash(slot_p->data, (uint32_t)frames, v->block_align);
+        /* Diagnostic only (default off): the payload fingerprint is 64 reads
+         * instead of one per two words, but it still runs under g_lock and only
+         * answers the tear question, so it is gated at the verbose level a
+         * diagnostic run already sets (debug.korra.xa2=2). */
+        slot_p->hash = (g_verbose >= 2)
+            ? xv_slice_hash(slot_p->data, (uint32_t)frames, v->block_align) : 0;
         v->qcount++;
         v->next_end = end;
         v->had_data = 1;
