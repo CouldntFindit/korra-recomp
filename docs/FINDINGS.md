@@ -8656,3 +8656,89 @@ aborted launch** disclosed above, **0 builds** (cap 1; banked tip artifact
 reused with md5 equality), **1 commit** (this record; cap 1), 0 Windows game
 runs.
 
+## 2026-12-14 (perf-device-ab session) - matched HUD A/B on `d49f21d`: the queue arm cuts mean dt 34.4 % (100.23 -> 65.73 ms) on three clean runs, but the fourth crashes at `0x00829880` with `poolguard=1` armed - regime veto, queue stays OUT, 30 fps not met
+
+Session scope: device A/B measurement only, **0 code changes, 0 builds**. HEAD
+`d49f21d`, `main == origin/main`, tree clean. Device: Galaxy S24 (serial never
+written in this record), exclusive. `perf=1 fps=30`, all pool probes off; the
+queue arm runs `waitq=1` + `poolguard=1` (`[poolguard] state guard=1 inject=0`
+in the run logs). Shipping defaults are unchanged: `waitq=0`, `poolguard=0`,
+`fps=30`.
+
+### Matched window and protocol
+
+One route and play script per run (title -> menu -> Story -> Continue -> HUD ->
+70 s play). Comparison window: `t=HUD+2 .. HUD+71` (upper bound exclusive),
+pooled over the printed `[perf] t=Ns` rows. Each run is its own `_log.txt`,
+`_perf.txt`, `_route_drive.txt`, `_exit-info.txt`; the log md5s are distinct.
+Every run logged `guest: entry 0x0077C3B7, dispatch 37327 functions`.
+
+Note on the shell status line: a `shell: ... guest=stub` line in the log is
+**not** a stub indication. `jni_bridge.cpp:255` prints `guest=%s` with
+`state.guest_started ? "stub" : "not linked"`, so it prints `guest=stub` when
+the guest IS started (inverted label). That is a doc/comment fix for a separate
+change; the code was not touched.
+
+True fps is `1000 / dt` (1000 / mean dt ms). The device report's
+`10.56 / 15.69 / 17.64 / 14.69` were frames per printed perf row, not fps;
+corrected values are `9.98 / 15.02 / 16.89 / 14.00` in the table below. The
+device report's fps column is superseded by this table.
+
+### Result table (matched window, `perf=1 fps=30`)
+
+| run | arm | dt ms | sleep ms | lock ms | blk ms | residual ms | true fps | n |
+|-----|-----|------:|---------:|--------:|-------:|------------:|---------:|---:|
+| `base_1` | `waitq=0`, probes off | 100.23 | 49.05 | 44.48 | 0.00 | 5.31 | 9.98 | 697 |
+| `waitq_1` | `waitq=1` + `poolguard=1` | 66.57 | 2.76 | 2.86 | 54.36 | 5.59 | 15.02 | 1051 |
+| `waitq_2` | `waitq=1` + `poolguard=1` | 59.19 | 3.84 | 2.23 | 47.25 | 5.02 | 16.89 | 1182 |
+| `waitq_3` | `waitq=1` + `poolguard=1` | 71.44 | 1.66 | 3.37 | 59.22 | 6.09 | 14.00 | 984 |
+| **mean of 3 clean queue runs** | `waitq=1` + `poolguard=1` | **65.73** | **2.755** | **2.82** | **53.61** | **5.568** | **15.30** | - |
+
+- dt: **-34.4 %** vs `base_1` (100.23 -> 65.73 ms).
+- Shape of the win: `sleep` (49.05 -> 2.76 ms) and `lock` (44.48 -> 2.82 ms)
+  collapse; `blk` rises from 0.00 to 54.36 ms - the same wall time now shows up
+  as queue wait instead of sleep/lock. Residual is flat (~5-6 ms in every
+  run).
+- `waitq_4` (queue arm) crashed and is **excluded** from the means; only the
+  three clean queue runs (n = 3) enter them.
+
+### `waitq_4` crash (excluded from the means)
+
+- Site: `[crash] signal 11 ... guest_func=0x00829880` (coalesce), args
+  `2241B7F0 3F800000 3F800000`, `eax`/`esi=0x3F7FFFF8`, `ebx=0x2241B7F0`
+  (`perf_waitq_4_log.txt` lines 16092-16096).
+- Exit-info: timestamp `2026-12-14 20:48:44.003`, pid `24270`, `reason=2
+  (SIGNALED)`, `status=11`.
+- Timing: crash at `t=168 s`, ~62 s after HUD; the partial window is excluded.
+- `poolguard=1` was armed and did **not** prevent it.
+- Same site and shape as the 2026-12-04 `q5` crash.
+
+### Verdict
+
+- `waitq=1` is **not clean at N=4** (3 clean + 1 crash) -> **regime veto**.
+  The queue stays OUT.
+- Defaults unchanged: `waitq=0`, `poolguard=0`, `fps=30`.
+- 30 fps is **not met**: mean ~15.30 fps, best 16.89 fps (target is 33.3
+  ms/frame; the clean queue runs average 65.73 ms).
+- The measured win is the queue arm alone. The 2026-12-13 host-side fixes in
+  `b3b950d..d49f21d` (O(1) `obj_of`, staging reuse, audio RT hygiene,
+  `waitdiag` gate, ADPF bind) are not credited with any dt change.
+
+### Caveats and explicit not-verified list
+
+- Only **n = 3** clean queue runs and **one** baseline run (`base_1`);
+  run-to-run spread among the clean queue runs is 59.19-71.44 ms dt.
+- **30 fps:** not met / not verified (see above).
+- **Crash cause:** not diagnosed. The site (`0x00829880`, coalesce) and
+  register/arg shape are recorded; no root cause is claimed.
+- **Saves / Hw / props read-back:** saves `7,856 / 16 B` (readback), Hw-fed,
+  and props-reset were reported by the device session but are **not** in the
+  copied artifacts, so they are unproven from files here.
+- **`perf_waitq_4_crash.txt` is not waitq_4 evidence:** it is an unrelated
+  `tr.com.cinemaximum` crash. The real `waitq_4` crash is in
+  `perf_waitq_4_log.txt` lines 16092-16096 (paired with
+  `perf_waitq_4_exit-info.txt`).
+- **Inverted shell label:** `jni_bridge.cpp:255` prints `guest=stub` when the
+  guest is started; note for a doc/comment fix only, code untouched.
+
+Budget: one commit (this record). No build, no code edit, no default change.
