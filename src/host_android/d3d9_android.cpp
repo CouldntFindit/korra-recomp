@@ -329,14 +329,26 @@ uint32_t new_token(Kind kind, void *p, uint32_t owner) {
  *    (stage_release_lock). A budget-exhausted lock therefore costs one
  *    alloc/free pair - exactly the pre-change per-lock behaviour - and never
  *    adds permanent bytes.
- *  - d_Reset calls stage_invalidate_all(), which frees persistent AND one-shot
- *    buffers and clears every in-flight lock.
+ *  - d_Reset calls stage_invalidate_all(), which frees idle persistent and
+ *    one-shot buffers and defers any buffer whose lock is still in flight
+ *    (see there).
  *
  * The in-flight-but-never-UnlockRect'd case: the object keeps that ONE buffer
- * (persistent or one-shot) until its next Lock replaces it or d_Reset frees it,
- * i.e. it costs one alloc/free pair rather than permanent growth - the buffer
- * is never promoted into the persistent set, and a fresh one-shot object cannot
- * take the total past STAGE_BUDGET.
+ * (persistent or one-shot) until its next Lock replaces it or d_Reset frees it
+ * once it is idle, i.e. it costs one alloc/free pair rather than permanent
+ * growth - the buffer is never promoted into the persistent set, and a fresh
+ * one-shot object cannot take the total past STAGE_BUDGET.
+ *
+ * RESET INVARIANT: after d_Reset no staging buffer is freed while the guest can
+ * still hold the pointer it received from LockRect/Lock (lock_va). d_Reset
+ * clears only the DXVK-side lock fields and marks an in-flight buffer one-shot;
+ * lock_va and stage_va stay valid until the guest's Unlock (stage_release_lock)
+ * frees the buffer. stage_drop_idle treats an Obj as idle only when lock_va==0
+ * AND lock_host==nullptr, so budget eviction can never free a buffer the guest
+ * may still write. A deferred buffer whose lock is never Unlocked is not
+ * reclaimed by Reset (the guest may still hold it); it stays that Obj's one
+ * buffer until its next Lock (stage_reserve releases the old one-shot),
+ * becomes idle-evictable if released, or dies with the process.
  */
 #define STAGE_ALIGN   4096u
 #define STAGE_BUDGET  (128u << 20)   /* cap on retained staging bytes */
@@ -379,7 +391,17 @@ static void stage_drop_idle(Obj *except) {
 static void stage_release_lock(Obj *o) {
     if (!o) return;
     if (o->lock_oneshot) {
-        if (o->lock_va) ka_guest_free(o->lock_va);
+        if (o->lock_va) {
+            ka_guest_free(o->lock_va);
+            /* A persistent stage deferred by stage_invalidate_all() is freed
+             * here as that lock's one-shot; drop its stage bookkeeping too so
+             * stage_va/stage_cap/g_stage_bytes never dangle. */
+            if (o->stage_va == o->lock_va) {
+                g_stage_bytes -= o->stage_cap;
+                o->stage_va = 0;
+                o->stage_cap = 0;
+            }
+        }
         o->lock_oneshot = 0;
     }
     o->lock_va = 0;
@@ -449,23 +471,43 @@ static uint32_t stage_reserve(Obj *o, uint32_t need, const char *what) {
     return va;
 }
 
-/* Drop every staging buffer - persistent and one-shot - and every in-flight
- * lock. Called from d_Reset only: a Reset rebuilds DXVK's default-pool
+/* Drop idle staging buffers - persistent and one-shot - and clear every DXVK-
+ * side lock. Called from d_Reset only: a Reset rebuilds DXVK's default-pool
  * surfaces/textures and new_token mints a fresh Obj for each rebuilt resource,
- * so the buffers held by the old slots would pin their bytes for the life of the
- * process (tokens are never freed - Release is a no-op - so the slots themselves
- * are safe and must stay). An in-flight lock's lock_host also points into DXVK
- * memory the Reset frees, so it is cleared here to keep a later Unlock from
+ * so the buffers held by old idle slots would pin their bytes for the life of
+ * the process (tokens are never freed - Release is a no-op - so the slots
+ * themselves are safe and must stay). An in-flight lock's lock_host points into
+ * DXVK memory the Reset frees, so it is cleared here to keep a later Unlock from
  * copying into freed host memory. Runs on the attempt, not on success: a Reset
- * that failed halfway has destroyed part of the pool already. */
+ * that failed halfway has destroyed part of the pool already.
+ *
+ * The guest, however, was handed lock_va via LockRect/Lock and may still write
+ * it until its UnlockRect/Unlock. Freeing that buffer on the Reset attempt
+ * leaves the guest a dangling guest VA (UAF: stale/garbage texture after resume
+ * or clobbered heap). INVARIANT: after Reset no staging buffer is freed while
+ * the guest can still hold the pointer. So for an Obj with an in-flight lock
+ * (lock_host != nullptr || lock_va != 0) nothing is freed now: lock_va and
+ * stage_va are kept, and lock_oneshot=1 makes the existing Unlock path
+ * (stage_release_lock) free the buffer when the guest releases it. An Obj with
+ * no lock in flight is freed as today. */
 static void stage_invalidate_all(const char *why) {
-    uint32_t i, n = 0, ones = 0;
+    uint32_t i, n = 0, ones = 0, deferred = 0;
     unsigned long long bytes = 0;
     for (i = 0; i < g_obj_count; i++) {
         Obj *o = &g_objs[i];
+        int inflight = (o->lock_host != nullptr || o->lock_va != 0);
+        /* DXVK-side lock dies with the Reset either way; never copy back into
+         * host memory the Reset freed. */
         o->lock_host = nullptr;
         o->lock_size = 0;
         o->lock_pitch = 0;
+        if (inflight) {
+            /* Guest may still hold lock_va: free at its Unlock instead. Keep
+             * stage_va too; stage_release_lock clears it if it is lock_va. */
+            if (o->lock_va) o->lock_oneshot = 1;
+            deferred++;
+            continue;
+        }
         if (o->lock_oneshot) {
             if (o->lock_va) ka_guest_free(o->lock_va);
             o->lock_oneshot = 0;
@@ -480,9 +522,9 @@ static void stage_invalidate_all(const char *why) {
         o->stage_cap = 0;
         n++;
     }
-    if (n || ones)
-        ka_log("d3d9: %s dropped %u lock staging buffers (%llu B) + %u one-shot",
-               why, n, bytes, ones);
+    if (n || ones || deferred)
+        ka_log("d3d9: %s dropped %u lock staging buffers (%llu B) + %u one-shot, deferred=%u",
+               why, n, bytes, ones, deferred);
 }
 
 /* Stack convention: the retaddr is already pushed, so A32(0) is at g_esp+4. */
@@ -774,12 +816,14 @@ void d_Reset() {
     hr = d9_call([&] { return DEV->Reset(gpp ? &pp : nullptr); });
     /* INVALIDATION POINT for the lock staging buffers: every default-pool
      * surface/texture behind a token is rebuilt by this Reset and new_token
-     * mints a new Obj for each rebuilt resource, so the buffers held by the old
-     * slots are dead weight (921,600 B per locked surface, per reset). An
+     * mints a new Obj for each rebuilt resource, so the buffers held by old
+     * idle slots are dead weight (921,600 B per locked surface, per reset). An
      * in-flight lock's lock_host also points into DXVK memory the Reset frees,
-     * so both are dropped here - on the attempt, before the SUCCEEDED branch,
-     * because a Reset that failed halfway has already destroyed part of the
-     * pool. Nothing else frees a staging buffer; the lock paths only reserve. */
+     * so the DXVK-side fields are cleared here - on the attempt, before the
+     * SUCCEEDED branch, because a Reset that failed halfway has already
+     * destroyed part of the pool. A buffer whose lock is still in flight is
+     * kept for the guest until its Unlock (see stage_invalidate_all). Nothing
+     * else frees a staging buffer; the lock paths only reserve. */
     stage_invalidate_all("Reset");
     if (SUCCEEDED(hr)) {
         /* DXVK's Reset rebuilt the swap chain against the window the WSI has
