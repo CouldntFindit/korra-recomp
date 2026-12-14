@@ -91,6 +91,8 @@ struct Obj {
     void *lock_host = nullptr;   /* DXVK's mapped pointer while locked */
     uint32_t lock_size = 0;
     uint32_t lock_pitch = 0;
+    uint32_t stage_va = 0;       /* persistent lock staging buffer (grow-only) */
+    uint32_t stage_cap = 0;      /* its size in bytes; 0 == none */
 };
 
 Obj *g_objs;
@@ -288,6 +290,127 @@ uint32_t new_token(Kind kind, void *p, uint32_t owner) {
     /* vtable VA is per kind, independent of the instance */
     MEM32(obj) = g_vt[kind][0];
     return obj;
+}
+
+/* ------------------------------------------------------- lock staging buffers
+ *
+ * LockRect/Lock hand the guest a pointer it writes through, and DXVK's pBits is
+ * host memory the guest cannot touch, so every lock needs a guest-visible
+ * staging buffer that the Unlock copy-back reads from. It used to be one
+ * ka_guest_alloc + ka_guest_free per lock, i.e. per frame: a 1280x720 surface
+ * lock is lr.Pitch * height = 921,600 B and the engine locks a surface every
+ * frame, so the allocator's first-fit search ran over a 921,600 B block twice
+ * per frame (and the leaked version of the same buffer filled the 1 GiB guest
+ * heap in ~780 locks, docs/FINDINGS.md 2026-11-21).
+ *
+ * Each Obj now keeps ONE buffer (stage_va/stage_cap), reused across locks and
+ * reallocated only when a lock asks for more than it holds: a surface locked
+ * every frame settles after its first lock and then pays only the copy-back.
+ * Growth never shrinks. The request is kind-aware because the callers know
+ * their own geometry - a texture/surface asks for Pitch*Height, a vertex/index
+ * buffer for SizeToLock (0x10000 when the engine passes 0, "to the end of the
+ * buffer", as before). Reuse is content-safe: the old code freed and
+ * immediately reallocated the same size, and this allocator is first-fit over a
+ * free list without coalescing (memory_android.c:127), so the block it got back
+ * already held the previous lock's bytes.
+ *
+ * The buffer is freed by stage_invalidate_all() from d_Reset only - see there -
+ * and by stage_drop_idle() when the live total crosses a budget, because the
+ * slot table never shrinks: without that cap an engine that locks a fresh
+ * texture every frame would pin 921,600 B per texture until the guest heap ran
+ * dry, which is the failure the per-lock free was added for in 2026-11-21.
+ */
+#define STAGE_ALIGN   4096u
+#define STAGE_BUDGET  (128u << 20)   /* live staging bytes before idle ones go */
+static int g_stage_logs;         /* first few reserve/grow lines only */
+static uint32_t g_stage_bytes;   /* sum of every Obj's stage_cap */
+
+/* Free every staging buffer that is not in flight (an in-flight lock still has
+ * the guest writing into its buffer, so lock_va/lock_host keep it). Only called
+ * when the budget is crossed; a dropped buffer costs one reallocation at that
+ * object's next lock and nothing else. */
+static void stage_drop_idle(Obj *except) {
+    uint32_t i, n = 0;
+    unsigned long long bytes = 0;
+    for (i = 0; i < g_obj_count; i++) {
+        Obj *o = &g_objs[i];
+        if (o == except || !o->stage_va) continue;
+        if (o->lock_va || o->lock_host) continue;
+        bytes += o->stage_cap;
+        g_stage_bytes -= o->stage_cap;
+        ka_guest_free(o->stage_va);
+        o->stage_va = 0;
+        o->stage_cap = 0;
+        n++;
+    }
+    if (n)
+        ka_log("d3d9: lock staging over %u B: dropped %u idle buffers (%llu B)",
+               (unsigned)STAGE_BUDGET, n, bytes);
+}
+
+/* Guest VA of a staging buffer of at least `need` bytes, owned by `o`. */
+static uint32_t stage_reserve(Obj *o, uint32_t need, const char *what) {
+    uint32_t cap, va;
+    if (!o) return 0;
+    if (!need) need = 1;
+    cap = (need + (STAGE_ALIGN - 1u)) & ~(STAGE_ALIGN - 1u);
+    if (o->stage_va && o->stage_cap >= cap) return o->stage_va;
+    if (g_stage_bytes + cap > STAGE_BUDGET) {
+        stage_drop_idle(o);
+        if (g_stage_bytes + cap > STAGE_BUDGET)
+            ka_log("d3d9: %s lock staging %u B over budget (%u B live)", what, cap,
+                   g_stage_bytes);
+    }
+    /* Allocate before freeing, so a failed grow keeps the buffer we have.
+     * A 0 reaches the guest as a NULL locked-rect pointer, which is what an
+     * exhausted heap produced before as well; never hand back the smaller
+     * block, the guest would write past its end. */
+    va = ka_guest_alloc(cap, 16);
+    if (!va) {
+        ka_log("d3d9: %s lock staging %u B failed (have %u)", what, cap, o->stage_cap);
+        return 0;
+    }
+    if (g_stage_logs < 16) {
+        g_stage_logs++;
+        ka_log("d3d9: %s lock staging %u -> %u B at %08X", what, o->stage_cap, cap, va);
+    }
+    if (o->stage_va) {
+        g_stage_bytes -= o->stage_cap;
+        ka_guest_free(o->stage_va);
+    }
+    o->stage_va = va;
+    o->stage_cap = cap;
+    g_stage_bytes += cap;
+    return va;
+}
+
+/* Drop every staging buffer and every in-flight lock. Called from d_Reset only:
+ * a Reset rebuilds DXVK's default-pool surfaces/textures and new_token mints a
+ * fresh Obj for each rebuilt resource, so the buffers held by the old slots
+ * would pin their bytes for the life of the process (tokens are never freed -
+ * Release is a no-op - so the slots themselves are safe and must stay). An
+ * in-flight lock's lock_host also points into DXVK memory the Reset frees, so
+ * it is cleared here to keep a later Unlock from copying into freed host
+ * memory. Runs on the attempt, not on success: a Reset that failed halfway has
+ * destroyed part of the pool already. */
+static void stage_invalidate_all(const char *why) {
+    uint32_t i, n = 0;
+    unsigned long long bytes = 0;
+    for (i = 0; i < g_obj_count; i++) {
+        Obj *o = &g_objs[i];
+        o->lock_host = nullptr;
+        o->lock_size = 0;
+        o->lock_pitch = 0;
+        o->lock_va = 0;
+        if (!o->stage_va) continue;
+        bytes += o->stage_cap;
+        g_stage_bytes -= o->stage_cap;
+        ka_guest_free(o->stage_va);
+        o->stage_va = 0;
+        o->stage_cap = 0;
+        n++;
+    }
+    if (n) ka_log("d3d9: %s dropped %u lock staging buffers (%llu B)", why, n, bytes);
 }
 
 /* Stack convention: the retaddr is already pushed, so A32(0) is at g_esp+4. */
@@ -577,6 +700,15 @@ void d_Reset() {
                gpp->height, gpp->format, gpp->windowed, gpp->depth_format);
     }
     hr = d9_call([&] { return DEV->Reset(gpp ? &pp : nullptr); });
+    /* INVALIDATION POINT for the lock staging buffers: every default-pool
+     * surface/texture behind a token is rebuilt by this Reset and new_token
+     * mints a new Obj for each rebuilt resource, so the buffers held by the old
+     * slots are dead weight (921,600 B per locked surface, per reset). An
+     * in-flight lock's lock_host also points into DXVK memory the Reset frees,
+     * so both are dropped here - on the attempt, before the SUCCEEDED branch,
+     * because a Reset that failed halfway has already destroyed part of the
+     * pool. Nothing else frees a staging buffer; the lock paths only reserve. */
+    stage_invalidate_all("Reset");
     if (SUCCEEDED(hr)) {
         /* DXVK's Reset rebuilt the swap chain against the window the WSI has
          * bound now (the presenter's surface-loss path binds the app's current
@@ -1049,8 +1181,7 @@ void t_LockRect() {
     if (SUCCEEDED(hr)) {
         TEX->GetLevelDesc(A32(0), &desc);
         uint32_t size = lr.Pitch * desc.Height;
-        if (o->lock_va) ka_guest_free(o->lock_va);   /* lock without unlock */
-        o->lock_va = ka_guest_alloc(size, 16);
+        o->lock_va = stage_reserve(o, size, "texture");   /* reused, not re-alloc'd */
         o->lock_host = lr.pBits;
         o->lock_size = size;
         o->lock_pitch = lr.Pitch;
@@ -1069,13 +1200,15 @@ void t_UnlockRect() {
     Obj *o = self_obj();
     if (o->lock_host && o->lock_va)
         memcpy(o->lock_host, ka_host(o->lock_va), o->lock_size);
-    /* The staging buffer is ours: LockRect allocates it and the guest's copy
-     * goes back through it, so it dies with the lock. It used to be leaked -
-     * a 1280x720 surface lock is 921,600 bytes, the engine locks a surface
-     * every frame, and the leak filled the 1 GiB guest heap in ~780 locks;
-     * the engine's next memcpy then wrote through the NULL the exhausted
-     * allocator returned (docs/FINDINGS.md, 2026-11-21). */
-    if (o->lock_va) { ka_guest_free(o->lock_va); o->lock_va = 0; }
+    /* The copy-back stays: the guest only ever wrote the staging buffer, so
+     * this is what reaches DXVK. The buffer itself is NOT freed here any more -
+     * it belongs to the Obj (stage_va) and the next lock reuses it. It used to
+     * be allocated and freed per lock: a 1280x720 surface lock is 921,600
+     * bytes, the engine locks a surface every frame, and the leaked version
+     * filled the 1 GiB guest heap in ~780 locks - the engine's next memcpy then
+     * wrote through the NULL the exhausted allocator returned
+     * (docs/FINDINGS.md, 2026-11-21). */
+    o->lock_va = 0;
     o->lock_host = nullptr;
     o->lock_size = 0;
     RET_HR(TEX->UnlockRect(A32(0)), 1);
@@ -1094,8 +1227,7 @@ void s_LockRect() {
     if (SUCCEEDED(hr)) {
         SURF->GetDesc(&desc);
         uint32_t size = lr.Pitch * desc.Height;
-        if (o->lock_va) ka_guest_free(o->lock_va);   /* lock without unlock */
-        o->lock_va = ka_guest_alloc(size, 16);
+        o->lock_va = stage_reserve(o, size, "surface");   /* reused, not re-alloc'd */
         o->lock_host = lr.pBits;
         o->lock_size = size;
         o->lock_pitch = lr.Pitch;
@@ -1108,7 +1240,7 @@ void s_UnlockRect() {
     Obj *o = self_obj();
     if (o->lock_host && o->lock_va)
         memcpy(o->lock_host, ka_host(o->lock_va), o->lock_size);
-    if (o->lock_va) { ka_guest_free(o->lock_va); o->lock_va = 0; }   /* see t_UnlockRect */
+    o->lock_va = 0;   /* see t_UnlockRect: the buffer belongs to the Obj */
     o->lock_host = nullptr;
     o->lock_size = 0;
     RET_HR(SURF->UnlockRect(), 0);
@@ -1139,8 +1271,8 @@ void b_Lock() {
     else
         hr = reinterpret_cast<IDirect3DIndexBuffer9 *>(o->p)->Lock(A32(0), A32(1), &host, A32(3));
     if (SUCCEEDED(hr)) {
-        if (o->lock_va) ka_guest_free(o->lock_va);   /* lock without unlock */
-        o->lock_va = ka_guest_alloc(A32(1) ? A32(1) : 0x10000, 16);
+        o->lock_va = stage_reserve(o, A32(1) ? A32(1) : 0x10000,
+                                   o->kind == K_VBUFFER ? "vbuffer" : "ibuffer");
         o->lock_host = host;
         o->lock_size = A32(1);
     }
@@ -1151,7 +1283,7 @@ void b_Unlock() {
     Obj *o = self_obj();
     if (o->lock_host && o->lock_va && o->lock_size)
         memcpy(o->lock_host, ka_host(o->lock_va), o->lock_size);
-    if (o->lock_va) { ka_guest_free(o->lock_va); o->lock_va = 0; }   /* see t_UnlockRect */
+    o->lock_va = 0;   /* see t_UnlockRect: the buffer belongs to the Obj */
     o->lock_host = nullptr;
     o->lock_size = 0;
     if (o->kind == K_VBUFFER)
