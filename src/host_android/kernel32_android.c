@@ -514,10 +514,14 @@ static void k_LeaveCriticalSection(void) {
     /* The pool allocator and the pool free both release their lock as the
      * last action of the lifted function, with the block still in EDI (alloc)
      * or its own frame (free); these are the host-visible return points the
-     * quarantine instrument needs (default off). 0x00828FA0 is the pool free's
-     * third caller (T1 site FA): same live EDI block, role unconfirmed, so its
-     * line is log-only and must not feed the alloc bookkeeping. Declared here
-     * because host_android.h is comment-only in this commit. */
+     * quarantine instrument needs (default off). 0x00828FA0 is the heap's
+     * SECOND pool allocator (verifier2 + sitefa, lifted body
+     * recomp_0054.c:91679-91764: pool index against 0xCA1EF0/0x48, EnterCS
+     * pool+0x20, (size, class, [pool+0x38]) into sub_00829980, size+4 added to
+     * [pool+0x40], block in eax, never calls sub_00828D80) - so its blocks get
+     * the same map/ring bookkeeping as the primary allocator's, not a log-only
+     * line. Declared here because host_android.h is comment-only in this
+     * commit. */
     if (g_cur_func == 0x00829000u) {
         ka_pool_q_alloc(g_edi);
     } else if (g_cur_func == 0x00828FA0u) {

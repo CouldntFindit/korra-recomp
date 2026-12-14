@@ -76,9 +76,17 @@
  *     line that names it (VICTIM/OFFSET/DOUBLE/tail), so blk+tid+fseq joins the
  *     pre-body value to the post-body record with no caller identity. The alloc
  *     side prints [poolq] ENTRY alloc with the fseq of the record its block
- *     retires, and the pool free's third caller (0x00828FA0) gets a log-only
- *     [poolq] SITE_FA line - its role is unconfirmed, so it must not feed the
- *     alloc bookkeeping. All three lines carry their own PQ_LOG_CAP budget
+ *     retires, and the heap's SECOND pool allocator (0x00828FA0) feeds the same
+ *     map/ring/ENTRY path plus its own log-only [poolq] SITE_FA line for its
+ *     denominator. That site was T1's unconfirmed "third caller" of the free;
+ *     verifier2 + sitefa proved from the lifted body
+ *     (recomp_0054.c:91679-91764) that it is an allocator - pool index against
+ *     0xCA1EF0 stride 0x48, EnterCS pool+0x20, (size, class, [pool+0x38]) into
+ *     sub_00829980 (the bin helper the primary allocator calls at 91817),
+ *     size+4 added to [pool+0x40], block returned in eax, and no call to
+ *     sub_00828D80. Leaving it out of the map made every block it allocates
+ *     look like a map miss (atid=0/aseq=0, gen=unknown) when it was later freed.
+ *     All three lines carry their own PQ_LOG_CAP budget
  *     (logged/seen on the stats and dump lines), so none of them can spend the
  *     shared victim budget.
  *
@@ -273,11 +281,11 @@ static uint32_t s_qgen;
  * logged tuple is kept so a repeated identical free cannot refill the log. */
 static uint32_t s_badarg_checks, s_badarg_hits;
 static uint32_t s_badarg_blk, s_badarg_in, s_badarg_seq;
-/* Entry correlator (debug.korra.poolq=1): every free prints one ENTRY line and
- * every hooked allocation one ENTRY alloc line, each with its own PQ_LOG_CAP
- * budget (`logged`), and the free's third caller (0x00828FA0, site FA) one
- * SITE_FA line. `seen` is the denominator, so a run whose log budget was spent
- * says how many frees/allocs it skipped. */
+/* Entry correlator (debug.korra.poolq=1): a covered free prints one ENTRY line,
+ * every hooked allocation of either pool allocator one ENTRY alloc line, each
+ * with its own PQ_LOG_CAP budget (`logged`), and the second allocator
+ * (0x00828FA0, site FA) one SITE_FA line of its own. `seen` is the denominator,
+ * so a run whose log budget was spent says how many frees/allocs it skipped. */
 static uint32_t s_entry_seen, s_entry_logged;
 static uint32_t s_aent_seen, s_aent_logged;
 static uint32_t s_fa_seen, s_fa_logged;
@@ -291,14 +299,24 @@ static __thread pq_ctx t_ctx;
 /* ---- logging ------------------------------------------------------------ */
 
 /* One line, one write: the crash handler and the free path must not depend on
- * stdio buffers, and a victim line must be on disk before the guest dies. */
+ * stdio buffers, and a victim line must be on disk before the guest dies.
+ * vsnprintf returns the length it WOULD have written, so writing n bytes from a
+ * buffer it filled to size-1 reads past the buffer: the dump line's worst case
+ * is ~654 chars (with the labelled ratios) against the old 640-byte buffer, not
+ * reachable at realistic magnitudes but not safe either. Buffer raised to 768
+ * AND n clamped; a clamped line keeps a newline so it cannot swallow the next
+ * one. */
 static void pq_line(const char *fmt, ...) {
-    char buf[640];
+    char buf[768];
     va_list ap;
     int n;
     va_start(ap, fmt);
     n = vsnprintf(buf, sizeof buf, fmt, ap);
     va_end(ap);
+    if (n > (int)sizeof buf - 1) {
+        n = (int)sizeof buf - 1;
+        if (n > 0 && buf[n - 1] != '\n') buf[n - 1] = '\n';
+    }
     if (n > 0) {
         ssize_t w = write(2, buf, (size_t)n);
         (void)w;
@@ -1750,16 +1768,25 @@ static void pq_entry_alloc(uint32_t idx, uint32_t block, uint32_t fseq) {
     }
 }
 
-/* Called at the allocator's LeaveCriticalSection (sub_00829000, block in EDI):
- * record the allocation call site and retire a matching quarantine record. */
-void ka_pool_q_alloc(uint32_t block) {
+/* Shared allocation bookkeeping for BOTH pool allocators. The primary allocator
+ * (sub_00829000) and the second one (sub_00828FA0) each return a chunk in EDI at
+ * their own LeaveCS, so both must record the block in the alloc map and retire
+ * the quarantine record it takes: a block that enters the heap through the
+ * second allocator and is later freed through sub_00828D80 otherwise records
+ * atid=0/aseq=0 and answers `gen=unknown(map-miss)` at judgement - the same
+ * shape as a genuinely missed hook, i.e. a blind spot in the reuse generation
+ * (and possibly part of the known ~5.5 % map-miss rate). `idx` is the pool index
+ * from [ebp+8] (0 when that slot is not readable).
+ *
+ * Read-only w.r.t. the guest: the map insert is host memory, the ring matches by
+ * pointer equality, so a wild block only inserts a dead map key, and every
+ * MEM32 sits behind pq_readable. The map is shared by both sites, so this also
+ * spends hash slots; a miss stays visible as atid=0/aent= on the counters. The
+ * insert itself is idempotent (same key refreshes the entry), so a path that
+ * somehow reached both sites would double only the accounting lines. */
+static void pq_alloc_common(uint32_t idx, uint32_t block) {
     pq_rec *hit = NULL;
-    uint32_t i, aep, idx = 0u;
-    pw_alloc(block);
-    if (!pq_on()) return;
-    /* The allocator's own (pool index, block) pair is host-visible here too, so
-     * the alloc side can be printed and joined to the record it retires. */
-    if (pq_readable(g_ebp + 8u, 4u)) idx = MEM32(g_ebp + 8u);
+    uint32_t i, aep;
     if (!pq_readable(block - 8u, 12u)) {
         pq_entry_alloc(idx, block, 0u);
         return;
@@ -1794,14 +1821,38 @@ void ka_pool_q_alloc(uint32_t block) {
     hit->raret = pq_word(g_ebp + 4u);
 }
 
-/* Third caller of the pool free (sub_00828FA0, T1 site FA): its block is live
- * in EDI at its own LeaveCS, exactly like the allocator's, and its pool index
- * is read from the same frame slot ([ebp+8], best effort: 0 when that slot is
- * not readable). Its role is unconfirmed, so this branch is log-only: it never
- * touches the alloc map or the quarantine ring, and its fseq would not mean
- * what the allocator's does. Default off (debug.korra.poolq=1), own log budget;
- * declared at its single call site because host_android.h is comment-only in
- * this commit (same shape as the reject accessors above). */
+/* Called at the primary allocator's LeaveCriticalSection (sub_00829000, block
+ * in EDI): record the allocation call site and retire a matching quarantine
+ * record. pw_alloc stays first and outside the property gate: the [pw] page
+ * watch baseline is not part of this instrument. */
+void ka_pool_q_alloc(uint32_t block) {
+    uint32_t idx = 0u;
+    pw_alloc(block);
+    if (!pq_on()) return;
+    /* The allocator's own (pool index, block) pair is host-visible here too, so
+     * the alloc side can be printed and joined to the record it retires. */
+    if (pq_readable(g_ebp + 8u, 4u)) idx = MEM32(g_ebp + 8u);
+    pq_alloc_common(idx, block);
+}
+
+/* The SECOND pool allocator (sub_00828FA0), not the pool free's third caller.
+ * Verified from the lifted body (recomp_0054.c:91679-91764, verifier2 + sitefa):
+ * it takes arg0 as a pool index against 0xCA1EF0 stride 0x48, EnterCS on
+ * pool+0x20, pushes (size, class, [pool+0x38]) into sub_00829980 - the same bin
+ * helper the primary allocator calls at 91817 - adds size+4 to [pool+0x40], and
+ * returns the block in eax; it never calls sub_00828D80. So its allocations are
+ * real pool blocks and must feed the same map/ring/ENTRY path
+ * (pq_alloc_common); the earlier "log-only, role unconfirmed" branch left every
+ * such block without a map entry, which the free side then reported as a map
+ * miss.
+ *
+ * The block at this LeaveCS is that returned chunk. The SITE_FA line is this
+ * site's own denominator (s_fa_seen/logged) and is printed immediately before
+ * this allocation's shared [poolq] ENTRY alloc line. No pw_alloc here: the [pw]
+ * baseline belongs to the primary allocator only. Default off
+ * (debug.korra.poolq=1); declared at its single call site because
+ * host_android.h is comment-only in this commit (same shape as the reject
+ * accessors above). */
 void ka_pool_q_alloc_fa(uint32_t block) {
     uint32_t idx = 0u, size = 0u;
     if (!pq_on()) return;
@@ -1813,6 +1864,7 @@ void ka_pool_q_alloc_fa(uint32_t block) {
         pq_line("[poolq] SITE_FA blk=%08X idx=%u size=%u tid=%u\n",
                 block, idx, size, ka_guest_tid());
     }
+    pq_alloc_common(idx, block);
 }
 
 /* ---- crash dump --------------------------------------------------------- */

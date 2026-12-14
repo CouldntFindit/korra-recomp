@@ -110,17 +110,23 @@ void      ka_pool_guard_free(uint32_t pool_index, uint32_t block);
  * OFFSET, DOUBLE first/second, the dump's tail), so blk+tid+fseq joins the
  * pre-body value to the post-body record with no caller identity. The allocator's
  * LeaveCS prints [poolq] ENTRY alloc with the fseq of the record its block
- * retires (0 = none), and the pool free's third caller (0x00828FA0) prints a
- * log-only [poolq] SITE_FA line: its role is unconfirmed, so it never touches the
- * alloc map or the ring. All three lines are bounded by PQ_LOG_CAP through their
- * own budgets and report logged/seen as `entry=`, `aent=` and `fa=` on the stats
- * and dump lines. Read-only: the only
- * guest reads are MEM32(block-4) and the guest frame slot, both behind
+ * retires (0 = none), and the heap's second pool allocator (0x00828FA0) feeds
+ * the same map/ring/ENTRY path plus a [poolq] SITE_FA line for its own
+ * denominator: verifier2 + sitefa proved from the lifted body
+ * (recomp_0054.c:91679-91764) that this site allocates - pool index against
+ * 0xCA1EF0/0x48, EnterCS pool+0x20, (size, class, [pool+0x38]) into
+ * sub_00829980, size+4 added to [pool+0x40], block in eax, no call to
+ * sub_00828D80 - so keeping it out of the map made its blocks read as map
+ * misses when the free later judged them. All three lines are bounded by
+ * PQ_LOG_CAP through their own budgets and report logged/seen as `entry=`,
+ * `aent=` and `fa=` on the stats and dump lines. Read-only: the only guest
+ * reads are MEM32(block-4) and the guest frame slot, both behind
  * pq_readable; no guest write, no withheld free. */
 void      ka_pool_q_free_entry(uint32_t pool_index, uint32_t block);
 void      ka_pool_q_free_done(void);          /* at the free's LeaveCS */
 void      ka_pool_q_alloc(uint32_t block);    /* at sub_00829000's LeaveCS */
-/* ka_pool_q_alloc_fa(block) - site 0x00828FA0's LeaveCS, log-only - is declared
+/* ka_pool_q_alloc_fa(block) - the second pool allocator, 0x00828FA0's LeaveCS,
+ * same map/ring/ENTRY path plus its own SITE_FA line - is declared
  * at its single call site (kernel32_android.c) because this header is
  * comment-only in this commit. */
 void      ka_pool_classify_locked(void);      /* after the free's pool lock */
