@@ -93,6 +93,7 @@ struct Obj {
     uint32_t lock_pitch = 0;
     uint32_t stage_va = 0;       /* persistent lock staging buffer (grow-only) */
     uint32_t stage_cap = 0;      /* its size in bytes; 0 == none */
+    uint32_t lock_oneshot = 0;   /* lock_va is this lock's own buffer, free at Unlock */
 };
 
 Obj *g_objs;
@@ -314,16 +315,40 @@ uint32_t new_token(Kind kind, void *p, uint32_t owner) {
  * free list without coalescing (memory_android.c:127), so the block it got back
  * already held the previous lock's bytes.
  *
- * The buffer is freed by stage_invalidate_all() from d_Reset only - see there -
- * and by stage_drop_idle() when the live total crosses a budget, because the
- * slot table never shrinks: without that cap an engine that locks a fresh
- * texture every frame would pin 921,600 B per texture until the guest heap ran
- * dry, which is the failure the per-lock free was added for in 2026-11-21.
+ * The buffer is freed by stage_invalidate_all() from d_Reset (see there) - and
+ * RETENTION IS HARD-BOUNDED, because the slot table never shrinks (Release is a
+ * no-op): "one buffer per Obj" alone would let an engine that locks a fresh
+ * texture every frame pin 921,600 B per texture until the guest heap ran dry,
+ * the failure the per-lock free was added for in 2026-11-21. Two things bound
+ * what is *retained*:
+ *
+ *  - STAGE_BUDGET caps g_stage_bytes, the sum of the persistent buffers. A grow
+ *    that would cross it first drops idle buffers (stage_drop_idle); if the
+ *    budget is still crossed, the object gets NO persistent buffer and the lock
+ *    takes a one-shot one instead (Obj::lock_oneshot), which Unlock frees
+ *    (stage_release_lock). A budget-exhausted lock therefore costs one
+ *    alloc/free pair - exactly the pre-change per-lock behaviour - and never
+ *    adds permanent bytes.
+ *  - d_Reset calls stage_invalidate_all(), which frees persistent AND one-shot
+ *    buffers and clears every in-flight lock.
+ *
+ * The in-flight-but-never-UnlockRect'd case: the object keeps that ONE buffer
+ * (persistent or one-shot) until its next Lock replaces it or d_Reset frees it,
+ * i.e. it costs one alloc/free pair rather than permanent growth - the buffer
+ * is never promoted into the persistent set, and a fresh one-shot object cannot
+ * take the total past STAGE_BUDGET.
  */
 #define STAGE_ALIGN   4096u
-#define STAGE_BUDGET  (128u << 20)   /* live staging bytes before idle ones go */
-static int g_stage_logs;         /* first few reserve/grow lines only */
-static uint32_t g_stage_bytes;   /* sum of every Obj's stage_cap */
+#define STAGE_BUDGET  (128u << 20)   /* cap on retained staging bytes */
+static int g_stage_logs;              /* first few reserve/grow lines only */
+static int g_stage_oneshot_logs;      /* first few one-shot lines only */
+static unsigned g_stage_oneshot_calls;
+static uint32_t g_stage_bytes;        /* retained: sum of every Obj's stage_cap */
+
+/* Would adding `cap` retained bytes cross the budget? */
+static int stage_over_budget(uint32_t cap) {
+    return (unsigned long long)g_stage_bytes + cap > STAGE_BUDGET;
+}
 
 /* Free every staging buffer that is not in flight (an in-flight lock still has
  * the guest writing into its buffer, so lock_va/lock_host keep it). Only called
@@ -348,59 +373,104 @@ static void stage_drop_idle(Obj *except) {
                (unsigned)STAGE_BUDGET, n, bytes);
 }
 
-/* Guest VA of a staging buffer of at least `need` bytes, owned by `o`. */
+/* Give back the staging buffer of a finished lock: a persistent stage stays with
+ * the Obj for reuse, a one-shot one (budget exhaustion, see stage_reserve) is
+ * freed here. */
+static void stage_release_lock(Obj *o) {
+    if (!o) return;
+    if (o->lock_oneshot) {
+        if (o->lock_va) ka_guest_free(o->lock_va);
+        o->lock_oneshot = 0;
+    }
+    o->lock_va = 0;
+    o->lock_host = nullptr;
+    o->lock_size = 0;
+}
+
+/* Guest VA of a staging buffer of at least `need` bytes for the lock `o` is
+ * taking now; sets lock_oneshot when the buffer is temporary. */
 static uint32_t stage_reserve(Obj *o, uint32_t need, const char *what) {
     uint32_t cap, va;
     if (!o) return 0;
     if (!need) need = 1;
     cap = (need + (STAGE_ALIGN - 1u)) & ~(STAGE_ALIGN - 1u);
-    if (o->stage_va && o->stage_cap >= cap) return o->stage_va;
-    if (g_stage_bytes + cap > STAGE_BUDGET) {
-        stage_drop_idle(o);
-        if (g_stage_bytes + cap > STAGE_BUDGET)
-            ka_log("d3d9: %s lock staging %u B over budget (%u B live)", what, cap,
-                   g_stage_bytes);
+    /* A lock on this object that was never UnlockRect'd: its one-shot buffer is
+     * replaced by this lock (a persistent stage is reused in place below). */
+    if (o->lock_oneshot) stage_release_lock(o);
+    if (o->stage_va && o->stage_cap >= cap) return o->stage_va;   /* reuse */
+    if (stage_over_budget(cap)) stage_drop_idle(o);
+    if (!stage_over_budget(cap)) {
+        /* Persistent: allocate before freeing, so a failed grow keeps the
+         * buffer we have. A 0 reaches the guest as a NULL locked-rect pointer,
+         * which is what an exhausted heap produced before as well; never hand
+         * back the smaller block, the guest would write past its end. */
+        va = ka_guest_alloc(cap, 16);
+        if (!va) {
+            ka_log("d3d9: %s lock staging %u B failed (have %u)", what, cap, o->stage_cap);
+            return 0;
+        }
+        if (g_stage_logs < 16) {
+            g_stage_logs++;
+            ka_log("d3d9: %s lock staging %u -> %u B at %08X", what, o->stage_cap, cap, va);
+        }
+        if (o->stage_va) {
+            g_stage_bytes -= o->stage_cap;
+            ka_guest_free(o->stage_va);
+        }
+        o->stage_va = va;
+        o->stage_cap = cap;
+        g_stage_bytes += cap;
+        return va;
     }
-    /* Allocate before freeing, so a failed grow keeps the buffer we have.
-     * A 0 reaches the guest as a NULL locked-rect pointer, which is what an
-     * exhausted heap produced before as well; never hand back the smaller
-     * block, the guest would write past its end. */
-    va = ka_guest_alloc(cap, 16);
-    if (!va) {
-        ka_log("d3d9: %s lock staging %u B failed (have %u)", what, cap, o->stage_cap);
-        return 0;
-    }
-    if (g_stage_logs < 16) {
-        g_stage_logs++;
-        ka_log("d3d9: %s lock staging %u -> %u B at %08X", what, o->stage_cap, cap, va);
-    }
+    /* Budget exhausted and eviction freed nothing: this lock gets a temporary
+     * buffer that Unlock frees - one alloc/free pair, the pre-change cost -
+     * rather than a permanent one past the cap. The object's own smaller stage,
+     * if it had one, goes too: it cannot hold this request and its bytes are
+     * needed here. */
+    g_stage_oneshot_calls++;
     if (o->stage_va) {
         g_stage_bytes -= o->stage_cap;
         ka_guest_free(o->stage_va);
+        o->stage_va = 0;
+        o->stage_cap = 0;
     }
-    o->stage_va = va;
-    o->stage_cap = cap;
-    g_stage_bytes += cap;
+    va = ka_guest_alloc(cap, 16);
+    if (!va) {
+        ka_log("d3d9: %s one-shot staging %u B failed (over budget, %u B live)",
+               what, cap, g_stage_bytes);
+        return 0;
+    }
+    o->lock_oneshot = 1;
+    if (g_stage_oneshot_logs < 8) {
+        g_stage_oneshot_logs++;
+        ka_log("d3d9: %s one-shot staging %u B at %08X (over %u B, %u B live, n=%u)",
+               what, cap, va, (unsigned)STAGE_BUDGET, g_stage_bytes, g_stage_oneshot_calls);
+    }
     return va;
 }
 
-/* Drop every staging buffer and every in-flight lock. Called from d_Reset only:
- * a Reset rebuilds DXVK's default-pool surfaces/textures and new_token mints a
- * fresh Obj for each rebuilt resource, so the buffers held by the old slots
- * would pin their bytes for the life of the process (tokens are never freed -
- * Release is a no-op - so the slots themselves are safe and must stay). An
- * in-flight lock's lock_host also points into DXVK memory the Reset frees, so
- * it is cleared here to keep a later Unlock from copying into freed host
- * memory. Runs on the attempt, not on success: a Reset that failed halfway has
- * destroyed part of the pool already. */
+/* Drop every staging buffer - persistent and one-shot - and every in-flight
+ * lock. Called from d_Reset only: a Reset rebuilds DXVK's default-pool
+ * surfaces/textures and new_token mints a fresh Obj for each rebuilt resource,
+ * so the buffers held by the old slots would pin their bytes for the life of the
+ * process (tokens are never freed - Release is a no-op - so the slots themselves
+ * are safe and must stay). An in-flight lock's lock_host also points into DXVK
+ * memory the Reset frees, so it is cleared here to keep a later Unlock from
+ * copying into freed host memory. Runs on the attempt, not on success: a Reset
+ * that failed halfway has destroyed part of the pool already. */
 static void stage_invalidate_all(const char *why) {
-    uint32_t i, n = 0;
+    uint32_t i, n = 0, ones = 0;
     unsigned long long bytes = 0;
     for (i = 0; i < g_obj_count; i++) {
         Obj *o = &g_objs[i];
         o->lock_host = nullptr;
         o->lock_size = 0;
         o->lock_pitch = 0;
+        if (o->lock_oneshot) {
+            if (o->lock_va) ka_guest_free(o->lock_va);
+            o->lock_oneshot = 0;
+            ones++;
+        }
         o->lock_va = 0;
         if (!o->stage_va) continue;
         bytes += o->stage_cap;
@@ -410,7 +480,9 @@ static void stage_invalidate_all(const char *why) {
         o->stage_cap = 0;
         n++;
     }
-    if (n) ka_log("d3d9: %s dropped %u lock staging buffers (%llu B)", why, n, bytes);
+    if (n || ones)
+        ka_log("d3d9: %s dropped %u lock staging buffers (%llu B) + %u one-shot",
+               why, n, bytes, ones);
 }
 
 /* Stack convention: the retaddr is already pushed, so A32(0) is at g_esp+4. */
@@ -1201,16 +1273,15 @@ void t_UnlockRect() {
     if (o->lock_host && o->lock_va)
         memcpy(o->lock_host, ka_host(o->lock_va), o->lock_size);
     /* The copy-back stays: the guest only ever wrote the staging buffer, so
-     * this is what reaches DXVK. The buffer itself is NOT freed here any more -
-     * it belongs to the Obj (stage_va) and the next lock reuses it. It used to
-     * be allocated and freed per lock: a 1280x720 surface lock is 921,600
+     * this is what reaches DXVK. The buffer itself is NOT freed here while it is
+     * persistent - it belongs to the Obj (stage_va) and the next lock reuses it;
+     * a one-shot buffer (stage_reserve ran out of budget) IS freed here. It used
+     * to be allocated and freed per lock: a 1280x720 surface lock is 921,600
      * bytes, the engine locks a surface every frame, and the leaked version
      * filled the 1 GiB guest heap in ~780 locks - the engine's next memcpy then
      * wrote through the NULL the exhausted allocator returned
      * (docs/FINDINGS.md, 2026-11-21). */
-    o->lock_va = 0;
-    o->lock_host = nullptr;
-    o->lock_size = 0;
+    stage_release_lock(o);
     RET_HR(TEX->UnlockRect(A32(0)), 1);
 }
 void t_AddDirtyRect() { RET_HR(TEX->AddDirtyRect((const RECT *)P(A32(0))), 1); }
@@ -1240,9 +1311,7 @@ void s_UnlockRect() {
     Obj *o = self_obj();
     if (o->lock_host && o->lock_va)
         memcpy(o->lock_host, ka_host(o->lock_va), o->lock_size);
-    o->lock_va = 0;   /* see t_UnlockRect: the buffer belongs to the Obj */
-    o->lock_host = nullptr;
-    o->lock_size = 0;
+    stage_release_lock(o);   /* see t_UnlockRect */
     RET_HR(SURF->UnlockRect(), 0);
 }
 void s_GetDC() { RET_HR(SURF->GetDC((HDC *)P(A32(0))), 1); }
@@ -1283,9 +1352,7 @@ void b_Unlock() {
     Obj *o = self_obj();
     if (o->lock_host && o->lock_va && o->lock_size)
         memcpy(o->lock_host, ka_host(o->lock_va), o->lock_size);
-    o->lock_va = 0;   /* see t_UnlockRect: the buffer belongs to the Obj */
-    o->lock_host = nullptr;
-    o->lock_size = 0;
+    stage_release_lock(o);   /* see t_UnlockRect */
     if (o->kind == K_VBUFFER)
         RET_HR(reinterpret_cast<IDirect3DVertexBuffer9 *>(o->p)->Unlock(), 0);
     RET_HR(reinterpret_cast<IDirect3DIndexBuffer9 *>(o->p)->Unlock(), 0);
