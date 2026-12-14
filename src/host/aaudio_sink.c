@@ -93,6 +93,45 @@ static double adb(double lin) {
     return lin <= 1e-9 ? -180.0 : 20.0 * log10(lin);
 }
 
+/* ---------------------------------------------------------- shared counters
+ * note_block() accumulates on the device callback thread; the reporter thread,
+ * get_stats() and stop() read the same numbers from other threads, and
+ * korra_audio_sink_note_underrun() is called from the mixer thread inside that
+ * callback. Every shared field below is therefore touched through __atomic
+ * (relaxed: they are counters, nothing depends on their order) so the 1 Hz
+ * line cannot print a half-written double or a torn 64-bit frame count. No
+ * lock on purpose: the RT callback must never wait for a reader. */
+#define ST_LOAD64(p)     __atomic_load_n((p), __ATOMIC_RELAXED)
+#define ST_ADD64(p, v)   __atomic_add_fetch((p), (v), __ATOMIC_RELAXED)
+
+static double stat_load_d(const double *p) {
+    double v;
+    __atomic_load((double *)p, &v, __ATOMIC_RELAXED);
+    return v;
+}
+static void stat_add_d(double *p, double v) {
+    double cur = stat_load_d(p), next;
+    do { next = cur + v; }
+    while (!__atomic_compare_exchange(p, &cur, &next, 0,
+                                      __ATOMIC_RELAXED, __ATOMIC_RELAXED));
+}
+static void stat_max_d(double *p, double v) {
+    double cur = stat_load_d(p), next;
+    while (v > cur) {
+        next = v;
+        if (__atomic_compare_exchange(p, &cur, &next, 0,
+                                      __ATOMIC_RELAXED, __ATOMIC_RELAXED))
+            return;
+    }
+}
+/* sum and n are read as two relaxed loads: the ratio can lag the sum by at most
+ * one block's contribution, which is 0.4 % of a one-second window. */
+static double stat_rms(void) {
+    double sum = stat_load_d(&g_rms_sum);
+    unsigned long long n = ST_LOAD64(&g_rms_n);
+    return n ? sqrt(sum / (double)n) : 0.0;
+}
+
 /* RT path: accumulate only. No AAudio call, no log write - both live in the
  * reporter below, which also reads AAudioStream_getXRunCount. */
 static void note_block(const float *p, int frames) {
@@ -103,14 +142,16 @@ static void note_block(const float *p, int frames) {
         if (a > peak) peak = a;
         sum += a * a;
     }
-    if (peak > g_stats.peak) g_stats.peak = peak;
-    g_rms_sum += sum;
-    g_rms_n += (unsigned long long)n;
-    g_stats.frames += (unsigned long long)frames;
-    g_stats.blocks++;
-    if (peak < 3.16e-4) g_stats.silent_frames += (unsigned long long)frames;
-    else if (!g_stats.first_sound_frame)
-        g_stats.first_sound_frame = g_stats.frames;
+    stat_max_d(&g_stats.peak, peak);
+    stat_add_d(&g_rms_sum, sum);
+    ST_ADD64(&g_rms_n, (unsigned long long)n);
+    ST_ADD64(&g_stats.frames, (unsigned long long)frames);
+    __atomic_add_fetch(&g_stats.blocks, 1u, __ATOMIC_RELAXED);
+    if (peak < 3.16e-4)
+        ST_ADD64(&g_stats.silent_frames, (unsigned long long)frames);
+    else if (!ST_LOAD64(&g_stats.first_sound_frame))
+        __atomic_store_n(&g_stats.first_sound_frame, ST_LOAD64(&g_stats.frames),
+                         __ATOMIC_RELAXED);
 }
 
 /* The one place the sink asks the device for its xrun count. Runs on the
@@ -118,7 +159,7 @@ static void note_block(const float *p, int frames) {
  * callback thread. A negative answer is AAudio refusing the call, not a count:
  * the last good value is reported instead. */
 static void reporter_report(void) {
-    unsigned long long frames = g_stats.frames;
+    unsigned long long frames = ST_LOAD64(&g_stats.frames);
     int xrun = g_last_xrun, newx = 0;
     if (g_stream) {
         int r = (int)AAudioStream_getXRunCount(g_stream);
@@ -132,10 +173,10 @@ static void reporter_report(void) {
     alog("%.1f s frames=%llu peak=%.1f dBFS rms=%.1f dBFS quiet=%.1f s "
          "underruns=%llu xruns=%d (%d new)",
          (double)frames / (double)(g_out_rate ? g_out_rate : KORRA_AUDIO_RATE),
-         frames, adb(g_stats.peak),
-         adb(g_rms_n ? sqrt(g_rms_sum / (double)g_rms_n) : 0.0),
-         (double)g_stats.silent_frames / (double)(g_out_rate ? g_out_rate : KORRA_AUDIO_RATE),
-         g_stats.underruns, xrun, newx);
+         frames, adb(stat_load_d(&g_stats.peak)), adb(stat_rms()),
+         (double)ST_LOAD64(&g_stats.silent_frames) /
+             (double)(g_out_rate ? g_out_rate : KORRA_AUDIO_RATE),
+         ST_LOAD64(&g_stats.underruns), xrun, newx);
 }
 
 /* Wake often enough that stop() is not held up, and log on the same condition
@@ -148,7 +189,7 @@ static void *reporter_main(void *arg) {
     while (!__atomic_load_n(&g_rep_quit, __ATOMIC_ACQUIRE)) {
         nanosleep(&ts, NULL);
         if (__atomic_load_n(&g_rep_quit, __ATOMIC_ACQUIRE)) break;
-        if (g_stats.frames - g_last_log >=
+        if (ST_LOAD64(&g_stats.frames) - g_last_log >=
             (unsigned long long)(g_out_rate ? g_out_rate : KORRA_AUDIO_RATE))
             reporter_report();
     }
@@ -428,28 +469,39 @@ void korra_audio_sink_stop(void) {
     g_in = NULL;
     g_in_cap = 0;
     alog("stopped: %.3f s, peak %.1f dBFS, rms %.1f dBFS, underruns %llu, xruns %d",
-         (double)g_stats.frames / (double)(g_out_rate ? g_out_rate : KORRA_AUDIO_RATE),
-         adb(g_stats.peak),
-         adb(g_rms_n ? sqrt(g_rms_sum / (double)g_rms_n) : 0.0),
-         g_stats.underruns, g_last_xrun);
+         (double)ST_LOAD64(&g_stats.frames) /
+             (double)(g_out_rate ? g_out_rate : KORRA_AUDIO_RATE),
+         adb(stat_load_d(&g_stats.peak)), adb(stat_rms()),
+         ST_LOAD64(&g_stats.underruns), g_last_xrun);
 }
 
 int korra_audio_sink_live(void) { return g_live; }
 
 const char *korra_audio_sink_backend(void) { return g_live ? "aaudio" : "none"; }
 
+/* Fill every field from the atomics: a plain struct copy would race the
+ * callback on exactly the fields note_block publishes. */
 void korra_audio_sink_get_stats(korra_audio_stats *out) {
     if (!out) return;
-    *out = g_stats;
+    memset(out, 0, sizeof *out);
+    out->frames = ST_LOAD64(&g_stats.frames);
+    out->silent_frames = ST_LOAD64(&g_stats.silent_frames);
+    out->first_sound_frame = ST_LOAD64(&g_stats.first_sound_frame);
+    out->underruns = ST_LOAD64(&g_stats.underruns);
+    out->blocks = __atomic_load_n(&g_stats.blocks, __ATOMIC_RELAXED);
+    out->peak = stat_load_d(&g_stats.peak);
+    out->rms = stat_rms();
     out->backend = g_live ? KORRA_AUDIO_BACKEND_AAUDIO : KORRA_AUDIO_BACKEND_NONE;
     out->device_rate = g_out_rate;
     out->device_channels = g_out_channels;
     out->device_bits = (g_out_format == AAUDIO_FORMAT_PCM_FLOAT) ? 32 : 16;
     out->live = g_live;
-    out->rms = g_rms_n ? sqrt(g_rms_sum / (double)g_rms_n) : 0.0;
 }
 
-void korra_audio_sink_note_underrun(void) { g_stats.underruns++; }
+/* Called from the mixer thread, i.e. inside the device callback. */
+void korra_audio_sink_note_underrun(void) {
+    ST_ADD64(&g_stats.underruns, 1ull);
+}
 
 /* --------------------------------------------------------------- WAV dump
  * The Windows sink writes the same artifact for acceptance test 1, and it is

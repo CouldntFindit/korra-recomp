@@ -557,19 +557,31 @@ static void xv_read_at(xv_voice *v, double p, float *l, float *r) {
  * g_lock, on every submit (and again from the mixer for the OOR probe, i.e. on
  * the sink's callback thread). Now it is a diagnostic (gated at verbose >= 2 at
  * both call sites, so a default run performs zero hashes) and it reads at most
- * XV_HASH_SAMPLES words spread evenly across the whole slice. The same
- * (data, frames, align) always yields the same word set, so the submit-time hash
- * and the probe-time hash still compare like with like, and the sample still
- * covers the slice's end, not just its head. */
+ * XV_HASH_SAMPLES words spread evenly across the whole slice, plus the slice's
+ * last word. The same (data, frames, align) always yields the same word set, so
+ * the submit-time hash and the probe-time hash still compare like with like.
+ *
+ * The spread is k*words/n, not a stride of words/n: integer division made that
+ * stride 1 for 64 < words < 128, so the "sample" was the head 64 words and the
+ * end of the slice was never read. */
 #define XV_HASH_SAMPLES 64u
 static uint32_t xv_slice_hash(uint32_t data, uint32_t frames, uint32_t align) {
-    uint32_t h = 2166136261u, i, k, words, stride;
+    uint32_t h = 2166136261u, i, k, n, words;
     if (!data || !align || align < 4) return 0;
     words = frames * (align / 4);
     if (!words) return 0;
-    stride = words > XV_HASH_SAMPLES ? words / XV_HASH_SAMPLES : 1u;
-    for (k = 0, i = 0; k < XV_HASH_SAMPLES && i < words; k++, i += stride) {
-        uint32_t va = data + i * 4;
+    n = words < XV_HASH_SAMPLES ? words : XV_HASH_SAMPLES;
+    for (k = 0; k <= n; k++) {
+        uint32_t va;
+        if (k == n) {
+            /* The even spread ends at (n-1)*words/n; read the tail explicitly
+             * unless every word was already sampled. */
+            if (n >= words) break;
+            i = words - 1;
+        } else {
+            i = (uint32_t)((uint64_t)k * (uint64_t)words / (uint64_t)n);
+        }
+        va = data + i * 4;
         if (!xv_readable(va, 4)) return 0;
         h = (h ^ MEM32(va)) * 16777619u;
     }
