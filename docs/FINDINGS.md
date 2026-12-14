@@ -8742,3 +8742,57 @@ device report's fps column is superseded by this table.
   guest is started; note for a doc/comment fix only, code untouched.
 
 Budget: one commit (this record). No build, no code edit, no default change.
+
+## 2026-12-14 (later same day: crashcap + R1/R2 + Reset staging fix) - 9/9 queue crashcap runs clean with 0 victim/wild lines; R1 names the crash operand (pool-4 region, block=0x3F800000), R2 clears staging reuse and names the Reset-invalidation UAF fixed by `5f4c410`
+
+### Reset-invalidation staging UAF fixed (`5f4c410`)
+
+Commit `5f4c410` "fix(android): defer in-flight lock staging free across Reset"
+(`src/host_android/d3d9_android.cpp` only, +67/-23, guard 136 clean, compile OK,
+verifier PASS). `stage_invalidate_all` now clears the DXVK-side `lock_host` /
+`lock_size` / `lock_pitch` for all objects, and for an in-flight lock keeps
+`stage_va` and marks `lock_oneshot` so the guest pointer from `MEM32(out+4)`
+stays valid until its `Unlock`; `Unlock` skips the memcpy and releases; the
+deferred persistent accounting is fixed (`stage_va`/`stage_cap`/`g_stage_bytes`
+cleared when the freed one-shot aliases the persistent stage). This closes the
+Reset-invalidation UAF (R2 suspect C). Residual: a never-unlocked deferred
+buffer stays pinned until that object's next Lock or process exit, and is
+counted in the budget. Not verified on device: no game run with `5f4c410` yet;
+visual confirmation needs a rebuild with this commit.
+
+### Crashcap re-runs (installed `d49f21d`-era APK)
+
+Props: `waitq=1 poolguard=1 poolq=1 poolwild=1 poolwatch=1 perf=1 fps=30`,
+same route (HUD + 90 s play). **9/9 runs survived, 0 crashes, 0 `[poolq]`
+VICTIM/OFFSET/DOUBLE/BADARG/ENTRY-free, 0 `[poolwild]`, 0 `[pw] HIT` lines.**
+Cumulative 167,936 logged frees; `wild=167936/0`; `badarg=0`; `ver_bad=0`;
+`entry=0` (covered-only line); `aent seen 315,336` vs `fa seen 10,706` ->
+SITE_FA is ~3.39 % of pool hand-outs. Every run exited `reason=10` (force-stop
+by the session), props reset to `0/0/30`. Artifacts:
+`logs/crashcap_<n>_*`. P(0 in 9 | p=0.25) ~ 7.5 %, so the crash remains
+intermittent/unreproduced; note `poolq=1` slows frees and may mask a timing
+race. Queue regime still vetoed from the 2026-12-14 A/B; defaults unchanged
+(`waitq=0`, `poolguard=0`, `fps=30`).
+
+### R1 crash-lead analysis (read-only)
+
+- `0x2241B7F0` is the pool-4 region (`[rec+0x38]`).
+- `block=0x3F800000` (float 1.0); `eax=esi=0x3F7FFFF8` is `block-8`, not a
+  valid size word.
+- The 2026-12-12 soak had `new=3F800000 n=8` at payload offset 8.
+- No root cause is claimed yet; the operand shape links the crash to a float
+  1.0 written where a block pointer is read.
+
+### R2 staging audit (read-only)
+
+- Staging reuse is **not** a regression: the old free + first-fit alloc path
+  returned the same block.
+- The Reset-invalidation UAF was the one new mechanism and is now fixed by
+  `5f4c410` (pending device confirmation).
+
+### Owner report
+
+Performance was "pretty good at some points" with "occasional graphical bugs":
+remains an open report under investigation, not attributed. The Reset UAF is
+the candidate just fixed; device confirmation (rebuild with `5f4c410`) is
+needed before closing it.
