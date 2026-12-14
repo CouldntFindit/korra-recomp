@@ -195,10 +195,37 @@ HRESULT d9_call(Fn fn) {
 /* ---------------------------------------------------------------- helpers */
 void *P(uint32_t va) { return va ? ka_host(va) : nullptr; }
 
+/* Is the 12-byte token object at `token` safe to dereference? A token is a
+ * guest VA the heap handed out in new_token (ka_guest_alloc(12, 4)), so it must
+ * be 4-aligned and its whole 12 bytes inside the range mprotect'ed RW at init.
+ * ka_heap_commit_end(), not KA_HEAP_END: the rest of the heap band is PROT_NONE
+ * inside the 4 GiB reservation and a read there faults in the host shim rather
+ * than in the guest (host_android.h:141). A wild token - a stale refcount, a
+ * guest local read as `this` - must come back "not readable", never SIGSEGV. */
+static bool token_readable(uint32_t token) {
+    uint32_t end = ka_heap_commit_end();
+    if (token & 3u) return false;
+    if (token < KA_HEAP_BASE || token >= end) return false;
+    return token + 12u <= end;
+}
+
 Obj *obj_of(uint32_t token) {
+    uint32_t idx;
     if (!token) return nullptr;
-    /* Tokens are guest VAs from the guest heap, not a dense index: search the
-     * table. A few hundred live objects, a handful of lookups per draw call. */
+    /* new_token stores the table index at MEM32(obj+8) and Release is a no-op,
+     * so the slot is stable for the object's life: resolve in O(1) instead of
+     * walking up to g_obj_count entries on every COM dispatch (this runs ~4x
+     * per COM call - ka_vtable_note_import, self_obj() up to 3x, DEV). Never
+     * dispatch on the index alone: the round-trip below is what proves the
+     * slot still belongs to this token. */
+    if (token_readable(token)) {
+        idx = MEM32(token + 8u);
+        if (idx < g_obj_count && g_objs[idx].token == token) return &g_objs[idx];
+    }
+    /* Fallback: one bounded pass. A token minted before MEM32(obj+8) was
+     * written, one outside the heap band, or one whose index slot was
+     * corrupted still resolves here (or reports "not ours"), so the O(1) path
+     * can never lose an object. */
     for (uint32_t i = 0; i < g_obj_count; i++)
         if (g_objs[i].token == token) return &g_objs[i];
     return nullptr;
