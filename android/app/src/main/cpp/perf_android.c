@@ -28,8 +28,10 @@
  * covers, and the platform rejects reports from a thread the session does not
  * list - this file's init runs on the shell thread while the reports come from
  * the render thread. The session is therefore created on the first call from
- * the reporting thread (once), and after a create or a report fails the
- * mechanism is switched off for the run instead of being retried per frame.
+ * the reporting thread (once, guarded by a compare-exchange so two Presents
+ * arriving together cannot create two sessions), and after a create or a
+ * report fails the mechanism is switched off for the run instead of being
+ * retried per frame.
  */
 #include "korra_android.h"
 
@@ -57,9 +59,16 @@ static report_actual_fn report_actual;
 static set_threads_fn set_threads;
 static set_frame_rate_fn set_frame_rate;
 static APerformanceHintManager* manager;    /* for the lazy session create */
-static APerformanceHintSession* session;
+static APerformanceHintSession* session;    /* published by the creating thread */
 static int32_t session_tid;                 /* the thread the session names */
-static int session_off;                     /* create or report failed: not retried */
+/* 0 = not created, 1 = one thread is creating it, 2 = ready, 3 = switched off
+ * (createSession or reportActualWorkDuration failed). A word rather than a flag
+ * so two first Presents cannot both create a session - the second
+ * createSession would replace the first session and leak it: the winner of the
+ * compare-exchange creates, the loser skips that one frame. The word is a
+ * naturally aligned int, so the arm64 outline atomics (casal or ldaxr/stlxr)
+ * operate on a legal operand. */
+static int bind_state;
 static int foreign_tid_logged;
 static int initialised;
 static long long target_ns = 33333333LL;   /* 30 fps: the port's default */
@@ -86,8 +95,13 @@ void korra_perf_init(void) {
     if (initialised) {
         return;
     }
-    initialised = 1;
+    /* Sample the port's rate before setting the flag: korra_perf_target_ns()
+     * only reads debug.korra.fps while `initialised` is clear, so setting it
+     * first left target_ns/hinted_fps on the built-in 30 and neither the ADPF
+     * target nor the window hint ever followed the property, while the engine's
+     * own cap (fps_cap_android.c) reads it directly and did. */
     korra_perf_target_ns();
+    initialised = 1;
 
     void* lib = dlopen("libandroid.so", RTLD_NOW | RTLD_LOCAL);
     if (lib) {
@@ -151,24 +165,44 @@ void korra_perf_frame(void* native_window, long long work_ns, long long target) 
  * the player sees. Runs on the rendering thread, which is the thread the ADPF
  * session must name, so the session is created here on its first call. */
 void korra_perf_guest_frame(long long work_ns) {
-    if (session_off || work_ns <= 0) return;
+    APerformanceHintSession* s;
+    if (work_ns <= 0) return;
 
-    int32_t tid = (int32_t)gettid();
-    if (!session) {
-        if (!create_session || !report_actual || !manager) {
-            session_off = 1;
+    const int32_t tid = (int32_t)gettid();
+    const int st = __atomic_load_n(&bind_state, __ATOMIC_ACQUIRE);
+    if (st != 0 && st != 2) return;   /* being created elsewhere, or off */
+
+    if (st == 0) {
+        int expected = 0;
+        if (!__atomic_compare_exchange_n(&bind_state, &expected, 1, 0,
+                                         __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+            /* Another thread won the one-shot: it owns the session, so this
+             * frame is not reported rather than a second session created. */
             return;
         }
-        session = create_session(manager, &tid, 1, target_ns);
-        if (!session) {
-            session_off = 1;   /* one attempt per run, never per frame */
+        if (!create_session || !report_actual || !manager) {
+            __atomic_store_n(&bind_state, 3, __ATOMIC_RELEASE);
+            return;
+        }
+        s = create_session(manager, &tid, 1, target_ns);
+        if (!s) {
+            __atomic_store_n(&bind_state, 3, __ATOMIC_RELEASE);
             korra_logv("perf: adpf createSession failed on tid %d, hints off", (int)tid);
             return;
         }
         session_tid = tid;
+        __atomic_store_n(&session, s, __ATOMIC_RELEASE);
+        __atomic_store_n(&bind_state, 2, __ATOMIC_RELEASE);
         korra_logv("perf: adpf session on render tid %d (target %.1fms)",
                    (int)tid, (double)target_ns / 1e6);
-    } else if (tid != session_tid) {
+    }
+
+    /* State 2 is stored after the session pointer and its tid, and both are
+     * read under the matching acquire, so this cannot be NULL - the check only
+     * keeps a later reordering of those stores from turning into a fault. */
+    s = __atomic_load_n(&session, __ATOMIC_ACQUIRE);
+    if (!s) return;
+    if (tid != session_tid) {
         /* A session covers the threads it was created with. Reports from any
          * other thread answer an error, so say it once instead of per frame. */
         if (!foreign_tid_logged) {
@@ -179,8 +213,8 @@ void korra_perf_guest_frame(long long work_ns) {
         return;
     }
 
-    if (report_actual(session, (int64_t)work_ns) < 0) {
-        session_off = 1;   /* the platform refused this session: stop calling */
+    if (report_actual(s, (int64_t)work_ns) < 0) {
+        __atomic_store_n(&bind_state, 3, __ATOMIC_RELEASE);
         korra_logv("perf: adpf reportActualWorkDuration rejected on tid %d, hints off",
                    (int)tid);
     }
