@@ -22,7 +22,20 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
 option(KORRA_LINK_GUEST "Link the lifted guest C and the Android host" OFF)
 option(KORRA_WITH_DXVK "Link a prepared dxvk-native tree" OFF)
-option(KORRA_LOCAL_REGS "Compile the lifted guest with per-function local integer registers (Stage 2 step 1b A/B)" OFF)
+# Stage 2 milestone A: per-thread CPU state (RECOMP_TLS in recomp_types.h)
+# plus per-function local integer registers. Default ON for the A/B build;
+# pass -PkorraLocalRegs=OFF to build the baseline. No -ftls-model flag: the
+# default general-dynamic model is safe for a library loaded by the Android
+# linker (dlopen); initial-exec would trade a static-TLS slot for TP-relative
+# ldr and risks dlopen failure if the static TLS area is exhausted.
+option(KORRA_LOCAL_REGS "Compile the lifted guest with per-function local integer registers (Stage 2 step 1b A/B)" ON)
+# Milestone A knob: per-thread CPU state (RECOMP_TLS) ships with local
+# registers, so this also turns RECOMP_LOCAL_REGS on. It exists because
+# app/build.gradle.kts currently injects -DKORRA_LOCAL_REGS=OFF whenever
+# -PkorraLocalRegs is not given, which would override the option default.
+# Baseline A/B: build with -PkorraLocalRegs=OFF -DKORRA_TLS=OFF (or fix
+# build.gradle.kts to default the property to ON).
+option(KORRA_TLS "Stage 2 milestone A: RECOMP_TLS register file + RECOMP_LOCAL_REGS" ON)
 
 # android/app/src/main/cpp -> repository root
 get_filename_component(KORRA_REPO_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/../../../../.." ABSOLUTE)
@@ -108,10 +121,11 @@ if(KORRA_LINK_GUEST)
         endif()
     endforeach()
     target_compile_definitions(korra_guest PRIVATE KORRA_ANDROID=1)
-    # Stage 2 step 1b A/B: per-function local integer registers instead of the
-    # global register file. Compile-time only (macros in recomp_types.h); the
-    # ticket logic is untouched. OFF by default; flip with -PkorraLocalRegs=ON.
-    if(KORRA_LOCAL_REGS)
+    # Stage 2 milestone A: per-function local integer registers over the
+    # per-thread (RECOMP_TLS) register file. Compile-time only (macros in
+    # recomp_types.h); the ticket logic is untouched. ON by default; pass
+    # -PkorraLocalRegs=OFF for the pre-TLS baseline.
+    if(KORRA_LOCAL_REGS OR KORRA_TLS)
         target_compile_definitions(korra_guest PRIVATE RECOMP_LOCAL_REGS)
     endif()
     target_link_libraries(korra PRIVATE korra_guest)

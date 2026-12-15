@@ -1,11 +1,12 @@
 /* spine_android.c - register file, machine lock, dispatch, shims, threads.
  *
- * The lifted guest has one global register file, so exactly one guest thread
- * runs at a time: mach_enter() takes a recursive process-wide lock and loads
- * that thread's saved registers, mach_leave() saves them and releases it. A
- * blocked host call inside a shim (sleep, file read) therefore also blocks the
- * guest, which is what the Windows host does too and what the engine's own
- * single-machine-lock assumption expects.
+ * The lifted guest's register file (g_eax..g_ebp, g_st, g_xmm, ...) is
+ * per-host-thread TLS (RECOMP_TLS, Korra-0015): each guest thread runs on one
+ * pthread and owns its own copy. The machine lock still serialises guest
+ * execution for now: mach_enter() takes a recursive process-wide lock, and
+ * mach_leave() releases it. A blocked host call inside a shim (sleep, file
+ * read) therefore still blocks the guest, which is what the Windows host does
+ * too and what the engine's own single-machine-lock assumption expects.
  *
  * Per-thread state lives in host TLS; the guest-visible TIB is a 4 KiB block
  * inside the guest window, because g_fs_base is a 32-bit VA.
@@ -25,25 +26,34 @@
 #include "host_android.h"
 
 /* ------------------------------------------------------------ register file */
-uint32_t  g_eax, g_ecx, g_edx, g_esp, g_ebx, g_esi, g_edi, g_ebp;
-double    g_st[8];
-int       g_fp_top;
-uint16_t  g_fpu_cw = 0x027F;
-uint16_t  g_seg_cs, g_seg_ds, g_seg_es, g_seg_fs, g_seg_gs, g_seg_ss;
-uint64_t  g_mm[8];
-uint32_t  g_fs_base, g_gs_base;
+/* Definitions must carry the same RECOMP_TLS as the extern declarations in
+ * recomp_types.h / recomp_simd.h (Korra-0015). */
+RECOMP_TLS uint32_t  g_eax, g_ecx, g_edx, g_esp, g_ebx, g_esi, g_edi, g_ebp;
+RECOMP_TLS double    g_st[8];
+RECOMP_TLS int       g_fp_top;
+RECOMP_TLS uint16_t  g_fpu_cw = 0x027F;
+RECOMP_TLS uint16_t  g_seg_cs, g_seg_ds, g_seg_es, g_seg_fs, g_seg_gs, g_seg_ss;
+RECOMP_TLS uint64_t  g_mm[8];
+RECOMP_TLS uint32_t  g_fs_base, g_gs_base;
+/* Host-global: the 4 GiB guest window mapping is shared by every thread. */
 ptrdiff_t g_mem_base;
-uint32_t  g_cur_func;
+RECOMP_TLS uint32_t  g_cur_func;
+/* Diagnostic name of the current import. Left non-TLS because recomp_trace.h
+ * (not owned by this patch) declares it without RECOMP_TLS and it is unused
+ * on Android; it is not guest CPU state. */
 const char *g_cur_import;
-uint32_t  g_icall_trace[ICALL_TRACE_SIZE], g_icall_from[ICALL_TRACE_SIZE];
-uint32_t  g_icall_trace_idx, g_icall_count;
+/* Per-thread ICALL rings: the crash handler runs on the faulting thread. */
+RECOMP_TLS uint32_t  g_icall_trace[ICALL_TRACE_SIZE], g_icall_from[ICALL_TRACE_SIZE];
+RECOMP_TLS uint32_t  g_icall_trace_idx, g_icall_count;
 static uint32_t g_trace_left = 12000;
 /* Every so many import dispatches, hand the machine to another guest thread.
  * The engine's spin-waits call InterlockedExchange in a loop that has no
  * instrumented lift back edge, so recomp_yield_hook never fires there. */
+/* Atomic: written by the machine holder on import dispatch, read by the
+ * watchdog thread and the frame probe on other threads. */
 static uint32_t g_import_calls;
 /* Read by the frame probe's calls/frame column (frame_probe_android.c). */
-uint32_t ka_import_calls(void) { return g_import_calls; }
+uint32_t ka_import_calls(void) { return __atomic_load_n(&g_import_calls, __ATOMIC_RELAXED); }
 /* Set from the guest's main thread (ka_spine_note_main); lets the import trace
  * above stay silent for the main thread and log only spawned workers. */
 static uint32_t g_main_fs;
@@ -55,8 +65,8 @@ static int g_wtrace_left = 800;
 
 /* SSE/MMX register file and control word (recomp_simd.h). The lifted code uses
  * them for every movaps/mulps/movd instruction. */
-V128      g_xmm[8];
-uint32_t  g_mxcsr = 0x1F80u;   /* round-to-nearest, all exceptions masked */
+RECOMP_TLS V128      g_xmm[8];
+RECOMP_TLS uint32_t  g_mxcsr = 0x1F80u;   /* round-to-nearest, all exceptions masked */
 
 /* An instruction the lifter could not express. Continuing is the worst failure
  * a recompile can have (the state is already wrong), so name it and stop. */
@@ -69,12 +79,10 @@ void recomp_unimpl(uint32_t va, const char *what) {
 /* --------------------------------------------------------------- the lock */
 static pthread_mutex_t g_mach = PTHREAD_RECURSIVE_MUTEX_INITIALIZER_NP;
 
+/* The guest register state is TLS (g_* above), so tstate only holds the host
+ * bookkeeping a guest thread owns; the old saved eax..mm mirror is gone
+ * (Korra-0015). */
 typedef struct {
-    uint32_t eax, ecx, edx, esp, ebx, esi, edi, ebp, fs, cur;
-    double   st[8];
-    int      fp_top;
-    uint16_t fpu_cw;
-    uint64_t mm[8];
     int      depth, inited;
     uint32_t tls[64];
     uint32_t last_error;
@@ -87,19 +95,58 @@ typedef struct {
 
 static __thread tstate g_ts;
 
-static void regs_save(tstate *t) {
-    t->eax=g_eax; t->ecx=g_ecx; t->edx=g_edx; t->esp=g_esp;
-    t->ebx=g_ebx; t->esi=g_esi; t->edi=g_edi; t->ebp=g_ebp;
-    t->fs=g_fs_base; t->cur=g_cur_func;
-    memcpy(t->st, g_st, sizeof g_st); t->fp_top=g_fp_top; t->fpu_cw=g_fpu_cw;
-    memcpy(t->mm, g_mm, sizeof g_mm);
+/* A snapshot of this thread's live TLS registers, used only by hle_call_guest()
+ * to nest a guest call on the same thread (host -> guest callback while the
+ * guest is already running) and restore the outer call's registers afterwards.
+ * mach_enter()/mach_leave() no longer save or load the register file: each
+ * guest thread's g_* lives in its own TLS for its whole life. */
+typedef struct {
+    uint32_t eax, ecx, edx, esp, ebx, esi, edi, ebp, fs, cur;
+    double   st[8];
+    int      fp_top;
+    uint16_t fpu_cw;
+    uint64_t mm[8];
+} regstate;
+
+static void regs_save(regstate *r) {
+    r->eax=g_eax; r->ecx=g_ecx; r->edx=g_edx; r->esp=g_esp;
+    r->ebx=g_ebx; r->esi=g_esi; r->edi=g_edi; r->ebp=g_ebp;
+    r->fs=g_fs_base; r->cur=g_cur_func;
+    memcpy(r->st, g_st, sizeof g_st); r->fp_top=g_fp_top; r->fpu_cw=g_fpu_cw;
+    memcpy(r->mm, g_mm, sizeof g_mm);
 }
-static void regs_load(const tstate *t) {
-    g_eax=t->eax; g_ecx=t->ecx; g_edx=t->edx; g_esp=t->esp;
-    g_ebx=t->ebx; g_esi=t->esi; g_edi=t->edi; g_ebp=t->ebp;
-    g_fs_base=t->fs; g_cur_func=t->cur;
-    memcpy(g_st, t->st, sizeof g_st); g_fp_top=t->fp_top; g_fpu_cw=t->fpu_cw;
-    memcpy(g_mm, t->mm, sizeof g_mm);
+static void regs_load(const regstate *r) {
+    g_eax=r->eax; g_ecx=r->ecx; g_edx=r->edx; g_esp=r->esp;
+    g_ebx=r->ebx; g_esi=r->esi; g_edi=r->edi; g_ebp=r->ebp;
+    g_fs_base=r->fs; g_cur_func=r->cur;
+    memcpy(g_st, r->st, sizeof g_st); g_fp_top=r->fp_top; g_fpu_cw=r->fpu_cw;
+    memcpy(g_mm, r->mm, sizeof g_mm);
+}
+
+/* Fresh guest-thread CPU state, directly in this thread's TLS. A guest thread
+ * starts with zeroed registers, fpu_cw 0x027F, mxcsr 0x1F80 and its fs: TIB
+ * base; this covers the main thread and workers alike (ka_thread_attach). */
+static void regs_tls_reset(uint32_t esp, uint32_t tib) {
+    g_eax = g_ecx = g_edx = g_ebx = g_esi = g_edi = g_ebp = 0;
+    g_esp = esp;
+    memset(g_st, 0, sizeof g_st);
+    g_fp_top = 0;
+    g_fpu_cw = 0x027F;
+    g_seg_cs = g_seg_ds = g_seg_es = g_seg_fs = g_seg_gs = g_seg_ss = 0;
+    memset(g_mm, 0, sizeof g_mm);
+    g_fs_base = tib;
+    g_gs_base = 0;
+    g_cur_func = 0;
+    memset(g_xmm, 0, sizeof g_xmm);
+    g_mxcsr = 0x1F80u;
+#ifndef RECOMP_X87_WINDOW
+    memset(g_st_i64, 0, sizeof g_st_i64);
+#endif
+    g_flag_k = g_flag_a = g_flag_b = g_flag_cf = 0;
+    memset(g_icall_trace, 0, sizeof g_icall_trace);
+    memset(g_icall_from, 0, sizeof g_icall_from);
+    g_icall_trace_idx = 0;
+    g_icall_count = 0;
 }
 
 /* Guest TIB: ExceptionList, StackBase, StackLimit, ..., Self. */
@@ -124,17 +171,15 @@ uint32_t ka_thread_attach(const char *why) {
         t[0x04/4] = esp + 64u;       /* StackBase */
         t[0x08/4] = limit;           /* StackLimit */
         t[0x18/4] = tib;             /* Self */
-        g_ts.esp = esp;
-        g_ts.fs  = tib;
-        g_ts.fpu_cw = 0x027F;
+        regs_tls_reset(esp, tib);
         g_ts.inited = 1;
         g_ts.last_error = 0;
         g_ts.stk_lo = limit;
         g_ts.stk_size = esp + 64u - limit;
         g_ts.tib_va = tib;
-        ka_log("thread: attach fs=%08X tib=%08X why=%s", g_ts.fs, tib, why ? why : "?");
+        ka_log("thread: attach fs=%08X tib=%08X why=%s", g_fs_base, tib, why ? why : "?");
     }
-    return g_ts.fs;
+    return g_fs_base;
 }
 
 /* A guest thread's stack and TIB are dead the moment the thread is. Releasing
@@ -152,7 +197,8 @@ void ka_thread_detach(void) {
     if (g_ts.stk_lo && g_ts.stk_size) ka_stack_release(g_ts.stk_lo, g_ts.stk_size);
     g_ts.stk_lo = g_ts.stk_size = 0;
     g_ts.inited = 0;
-    g_ts.esp = g_ts.fs = 0;
+    g_esp = 0;
+    g_fs_base = 0;
 }
 
 static volatile uint32_t g_wd_fs, g_wd_depth;
@@ -182,11 +228,10 @@ void mach_enter(void) {
         pthread_mutex_lock(&g_mach);
     }
     if (g_ts.depth++ == 0) {
-        regs_load(&g_ts);
         /* Mirror for the stall watchdog (see below): it cannot read this
          * thread's TLS, and a diagnostic read of a word only the machine holder
          * writes is harmless. */
-        g_wd_fs = g_ts.fs;
+        g_wd_fs = g_fs_base;
         g_wd_depth = g_ts.depth;
         if (!g_my_pt) g_my_pt = (uintptr_t)pthread_self();
         g_wd_pt = g_my_pt;
@@ -198,14 +243,14 @@ void mach_enter(void) {
             static __thread int logged;
             if (!logged) {
                 logged = 1;
-                ka_log("mach: first acquire fs=%08X", g_ts.fs);
+                ka_log("mach: first acquire fs=%08X", g_fs_base);
             }
         }
     }
 }
 
 void mach_leave(void) {
-    if (--g_ts.depth == 0) regs_save(&g_ts);
+    --g_ts.depth;
     g_wd_depth = g_ts.depth;
     pthread_mutex_unlock(&g_mach);
 }
@@ -214,7 +259,7 @@ void mach_leave(void) {
  * so the import trace can log only the spawned workers (which are the ones a
  * stuck boot needs to name). */
 void ka_spine_note_main(void) {
-    g_main_fs = g_ts.fs;
+    g_main_fs = g_fs_base;
     g_main_pt = pthread_self();
     g_main_tid = (pid_t)syscall(SYS_gettid);
 }
@@ -257,23 +302,30 @@ static void *watchdog_thread(void *arg) {
                        recomp_bsf_zero_hits, recomp_bsr_zero_hits);
             }
         }
-        if (last == g_import_calls) {
-            stalled++;
-            if (n < 40) {
-                n++;
-                ka_log("wd: stalled fs=%08X depth=%u func=%08X imports=%u back=%u esp=%08X",
-                       g_wd_fs, g_wd_depth, g_cur_func, g_import_calls, g_backedges, g_esp);
+        /* g_cur_func/g_esp/g_backedges are TLS of the machine holder, not this
+         * watchdog thread; read only the shared mirrors here. The SIGURG
+         * handler runs on the holder and captures its func/esp into
+         * g_stall_func/g_stall_esp for the probe line. */
+        {
+            uint32_t imports_now = __atomic_load_n(&g_import_calls, __ATOMIC_RELAXED);
+            if (last == imports_now) {
+                stalled++;
+                if (n < 40) {
+                    n++;
+                    ka_log("wd: stalled fs=%08X depth=%u imports=%u",
+                           g_wd_fs, g_wd_depth, imports_now);
+                }
+                /* Two silent seconds with no imports means the machine holder
+                 * is parked in host code; its own stack is the only thing that
+                 * can name where. Interrupt that thread so it samples itself. */
+                if (stalled == 2 || stalled == 6 || stalled == 12)
+                    ka_stall_probe_fire();
+            } else {
+                n = 0;
+                stalled = 0;
             }
-            /* Two silent seconds with no back edges means the machine holder
-             * is parked in host code; its own stack is the only thing that can
-             * name where. Interrupt that thread so it samples itself. */
-            if (stalled == 2 || stalled == 6 || stalled == 12)
-                ka_stall_probe_fire();
-        } else {
-            n = 0;
-            stalled = 0;
+            last = imports_now;
         }
-        last = g_import_calls;
     }
     return NULL;
 }
@@ -313,8 +365,15 @@ static void ka_stall_handler(int sig, siginfo_t *si, void *uc) {
     /* No logging here: ka_log takes a lock and a FILE, neither is safe from a
      * signal context. Capture the frames and let the watchdog print them. */
     g_stall_n = ka_host_bt(g_stall_pc, 40);
-    g_stall_esp = g_esp;
-    g_stall_func = g_cur_func;
+    /* This runs on the target thread, so its TLS g_* is the sampled guest
+     * thread's state. A non-guest host thread has inited == 0 and reads 0. */
+    if (g_ts.inited) {
+        g_stall_esp = g_esp;
+        g_stall_func = g_cur_func;
+    } else {
+        g_stall_esp = 0;
+        g_stall_func = 0;
+    }
 }
 /* Does the signal machinery work at all? Kill ourselves and see whether the
  * handler captured a stack; if this is zero the delivery is the problem, not
@@ -348,15 +407,26 @@ static void ka_stall_mask_log(const char *what, pid_t tid) {
 static void ka_stall_probe_fire(void) {
     int r;
     pthread_t target;
-    /* Read the guest stack the holder is sitting on. The lifted frame tick
-     * sub_00867E90 pushes ebx/esi/edi and its critical-section argument, so at
-     * loop level [esp]=0x00CA2034, [esp+4]=saved edi, [esp+8]=saved esi,
-     * [esp+0xC]=saved ebx (iterations still to run), [esp+0x10]=return VA.
-     * g_esp is a GUEST VA: the read must go through MEM32 (guest window), never
-     * through the number as a host pointer. Doing that once took a signal 11 in
-     * the watchdog, addr == esp (see the 2026-11-21 ledger entry). */
+    target = g_wd_pt ? (pthread_t)g_wd_pt : g_main_pt;
+    if (!target) { ka_log("stall: probe has no thread"); return; }
+    ka_log("stall: probe target=%s", g_wd_pt ? "holder" : "main");
+    g_stall_n = 0;
+    r = pthread_kill(target, SIGURG);
     {
-        uint32_t esp = g_esp, i;
+        struct timespec ts = { 0, 20 * 1000 * 1000 };
+        nanosleep(&ts, NULL);
+    }
+    /* Read the guest stack the holder is sitting on, using the holder's own
+     * esp captured by the SIGURG handler on that thread (g_esp is TLS, so the
+     * watchdog cannot read it directly). The lifted frame tick sub_00867E90
+     * pushes ebx/esi/edi and its critical-section argument, so at loop level
+     * [esp]=0x00CA2034, [esp+4]=saved edi, [esp+8]=saved esi, [esp+0xC]=saved
+     * ebx (iterations still to run), [esp+0x10]=return VA. g_stall_esp is a
+     * GUEST VA: the read must go through MEM32 (guest window), never through
+     * the number as a host pointer. Doing that once took a signal 11 in the
+     * watchdog, addr == esp (see the 2026-11-21 ledger entry). */
+    {
+        uint32_t esp = g_stall_esp, i;
         if (esp >= 0xC0000000u && esp <= 0xD0000000u) {
             ka_log("stk: esp=%08X [0]=%08X [1]=%08X [2]=%08X [3]=%08X [4]=%08X",
                    esp, MEM32(esp), MEM32(esp + 4), MEM32(esp + 8),
@@ -370,15 +440,6 @@ static void ka_stall_probe_fire(void) {
         } else {
             ka_log("stk: esp=%08X not a guest stack", esp);
         }
-    }
-    target = g_wd_pt ? (pthread_t)g_wd_pt : g_main_pt;
-    if (!target) { ka_log("stall: probe has no thread"); return; }
-    ka_log("stall: probe target=%s", g_wd_pt ? "holder" : "main");
-    g_stall_n = 0;
-    r = pthread_kill(target, SIGURG);
-    {
-        struct timespec ts = { 0, 20 * 1000 * 1000 };
-        nanosleep(&ts, NULL);
     }
     ka_log("stall: probe rc=%d frames=%d esp=%08X func=%08X",
            r, g_stall_n, g_stall_esp, g_stall_func);
@@ -693,7 +754,7 @@ recomp_func_t recomp_lookup_import(uint32_t va) {
                 ka_log("[import] %s esp=0x%08X ebp=0x%08X f=0x%08X", g_shim[i].name, g_esp, g_ebp,
                        g_cur_func);
         }
-        if ((++g_import_calls & 0xFFFu) == 0)
+        if ((__atomic_add_fetch(&g_import_calls, 1, __ATOMIC_RELAXED) & 0xFFFu) == 0)
             ka_machine_yield();
         /* Worker-only trace: the main thread's spin floods the shared budget,
          * so a stuck worker is invisible in the normal import log. This names
@@ -727,7 +788,7 @@ uint32_t hle_call_guest(uint32_t va, int nargs, const uint32_t *args) {
         abort();
     }
     mach_enter();
-    tstate saved = g_ts;
+    regstate saved;
     regs_save(&saved);
     for (int i = nargs - 1; i >= 0; i--) PUSH32(g_esp, args ? args[i] : 0);
     PUSH32(g_esp, RECOMP_RETADDR);
