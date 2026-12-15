@@ -55,6 +55,14 @@ static uint32_t g_heap_hi, g_heap_end;
  * lock; the sampler must not take it). */
 static uint32_t g_free_blocks, g_free_bytes;
 
+/* Stage 2 Milestone B (2026-12-15): the guest heap arena was the one host
+ * table with no lock at all (it relied on the machine lock). Guard the free
+ * list, bump pointer and census with this mutex so allocator entry points stay
+ * safe once guest threads run without the machine lock. Lock order: the heap
+ * lock is a leaf - it is never held while taking the machine lock or while
+ * logging (callers compute their result, drop the lock, then log). */
+static pthread_mutex_t g_heap_lock = PTHREAD_MUTEX_INITIALIZER;
+
 static uint32_t g_stack_hi;
 static uint32_t g_stack_end;
 
@@ -117,12 +125,19 @@ static int g_big_logs;
 
 uint32_t ka_guest_alloc(uint32_t size, uint32_t align) {
     if (!size) size = 16;
-    ka_alloc_calls++;
-    ka_alloc_bytes += size;
-    if (size > ka_alloc_max) ka_alloc_max = size;
+    uint32_t raw_size = size;
     if (!align) align = 16;
     if (align < 16) align = 16;
     size = (size + 15u) & ~15u;
+
+    uint32_t result = 0;
+    const char *log_what = NULL;
+    uint32_t log_va = 0, log_hi = 0;
+
+    pthread_mutex_lock(&g_heap_lock);
+    ka_alloc_calls++;
+    ka_alloc_bytes += raw_size;
+    if (raw_size > ka_alloc_max) ka_alloc_max = raw_size;
 
     /* First fit. Blocks are freed into a singly linked list; adjacent blocks
      * are not coalesced (guest churn is small compared with 1 GiB).
@@ -141,50 +156,70 @@ uint32_t ka_guest_alloc(uint32_t size, uint32_t align) {
             b->magic = 0;
             g_free_blocks--;
             g_free_bytes -= b->size;
+            result = va;
             if (size >= (4u << 20) && g_big_logs < 60) {
                 g_big_logs++;
-                ka_log("alloc: size=%u -> %08X (freed block)", size, va);
+                log_what = "freed block";
+                log_va = va;
             }
-            return va;
+            break;
         }
         pp = &b->next;
     }
-    uint32_t need = size + (uint32_t)sizeof(blk) + align;
-    if (g_heap_hi + need > g_heap_end) {
-        ka_log("guest heap exhausted (want %u bytes at 0x%08X)", size, g_heap_hi);
-        return 0;
-    }
-    {
-        uint32_t base = g_heap_hi;
-        uint32_t va2 = (base + (uint32_t)sizeof(blk) + align - 1u) & ~(align - 1u);
-        blk *b = (blk *)(g_win + va2 - sizeof(blk));
-        b->size = size;
-        b->magic = 0;
-        b->next = NULL;
-        g_heap_hi = va2 + size;
-        if (size >= (4u << 20) && g_big_logs < 60) {
-            g_big_logs++;
-            ka_log("alloc: size=%u -> %08X (bump, hi=%08X)", size, va2, g_heap_hi);
+    if (!result) {
+        uint32_t need = size + (uint32_t)sizeof(blk) + align;
+        if (g_heap_hi + need > g_heap_end) {
+            log_what = "exhausted";
+            log_va = g_heap_hi;
+        } else {
+            uint32_t base = g_heap_hi;
+            uint32_t va2 = (base + (uint32_t)sizeof(blk) + align - 1u) & ~(align - 1u);
+            blk *b = (blk *)(g_win + va2 - sizeof(blk));
+            b->size = size;
+            b->magic = 0;
+            b->next = NULL;
+            g_heap_hi = va2 + size;
+            result = va2;
+            if (size >= (4u << 20) && g_big_logs < 60) {
+                g_big_logs++;
+                log_what = "bump";
+                log_va = va2;
+                log_hi = g_heap_hi;
+            }
         }
-        return va2;
     }
+    pthread_mutex_unlock(&g_heap_lock);
+
+    if (log_what == "freed block")
+        ka_log("alloc: size=%u -> %08X (freed block)", size, log_va);
+    else if (log_what == "bump")
+        ka_log("alloc: size=%u -> %08X (bump, hi=%08X)", size, log_va, log_hi);
+    else if (log_what == "exhausted")
+        ka_log("guest heap exhausted (want %u bytes at 0x%08X)", size, log_va);
+    return result;
 }
 
 void ka_guest_free(uint32_t va) {
     if (!va) return;
+    pthread_mutex_lock(&g_heap_lock);
     blk *b = (blk *)(g_win + va - sizeof(blk));
-    if (b->magic == BLK_MAGIC) return;     /* double free */
-    b->magic = BLK_MAGIC;
-    b->next = g_free_list;
-    g_free_list = b;
-    g_free_blocks++;
-    g_free_bytes += b->size;
+    if (b->magic != BLK_MAGIC) {
+        b->magic = BLK_MAGIC;
+        b->next = g_free_list;
+        g_free_list = b;
+        g_free_blocks++;
+        g_free_bytes += b->size;
+    }
+    pthread_mutex_unlock(&g_heap_lock);
 }
 
 uint32_t ka_guest_size(uint32_t va) {
     if (!va) return 0;
+    pthread_mutex_lock(&g_heap_lock);
     blk *b = (blk *)(g_win + va - sizeof(blk));
-    return b->size;
+    uint32_t size = b->size;
+    pthread_mutex_unlock(&g_heap_lock);
+    return size;
 }
 
 uint32_t ka_guest_strdup(const char *s) {
@@ -250,16 +285,20 @@ void ka_stack_release(uint32_t lo, uint32_t size) {
 
 void ka_stack_stats(uint32_t *hi, uint32_t *end, uint32_t *free_blocks,
                     uint32_t *free_bytes) {
+    pthread_mutex_lock(&g_stack_lock);
     if (hi) *hi = g_stack_hi;
     if (end) *end = g_stack_end;
     if (free_blocks) *free_blocks = g_stack_free_b;
     if (free_bytes) *free_bytes = g_stack_free_bytes;
+    pthread_mutex_unlock(&g_stack_lock);
 }
 
 void ka_heap_stats(uint32_t *hi, uint32_t *free_blocks, uint32_t *free_bytes) {
+    pthread_mutex_lock(&g_heap_lock);
     if (hi) *hi = g_heap_hi;
     if (free_blocks) *free_blocks = g_free_blocks;
     if (free_bytes) *free_bytes = g_free_bytes;
+    pthread_mutex_unlock(&g_heap_lock);
 }
 
 /* The probes read guest memory through the reservation, so their readability
